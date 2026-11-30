@@ -2096,7 +2096,7 @@ fn spawn_watch_task(
         // ends, which leaves a narrow view (one owner, one namespace) empty
         // for minutes. A plain list is a complete response such a proxy
         // passes on, so fall back to list+watch when nothing arrives.
-        let mut first_data = using_streaming.then(|| Instant::now() + STREAMING_FIRST_DATA_TIMEOUT);
+        let mut first_data = using_streaming.then(|| Instant::now() + stall_deadline());
         // A slow server trips that deadline too. A plain list then needs the
         // `list` permission, which a streaming list does not, so a refused
         // list returns to the streaming list without a deadline. That holds
@@ -2278,7 +2278,7 @@ fn spawn_watch_task(
                     // list is not allowed here.
                     relist_due = true;
                     if using_streaming && !list_forbidden {
-                        first_data = Some(Instant::now() + STREAMING_FIRST_DATA_TIMEOUT);
+                        first_data = Some(Instant::now() + stall_deadline());
                     }
                     continue;
                 }
@@ -2329,12 +2329,27 @@ fn spawn_watch_task(
     })
 }
 
+fn stall_deadline() -> Duration {
+    #[cfg(test)]
+    return *STREAMING_FIRST_DATA_TIMEOUT;
+    #[cfg(not(test))]
+    STREAMING_FIRST_DATA_TIMEOUT
+}
+
 /// How long a streaming list may stay silent before the watch assumes a
 /// buffering proxy and switches to list+watch.
 #[cfg(not(test))]
 const STREAMING_FIRST_DATA_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(test)]
-const STREAMING_FIRST_DATA_TIMEOUT: Duration = Duration::from_millis(300);
+static STREAMING_FIRST_DATA_TIMEOUT: std::sync::LazyLock<Duration> =
+    std::sync::LazyLock::new(|| {
+        // shortcut: a child-process test whose token refresh outlasts 300 ms
+        // (Windows CI) sets this to keep the stall fallback out of its way.
+        std::env::var("SOFKA_TEST_STALL_MS")
+            .ok()
+            .and_then(|ms| ms.parse().ok())
+            .map_or(Duration::from_millis(300), Duration::from_millis)
+    });
 
 /// How long a watch must stay connected for a cut to count as routine.
 const QUIET_RECONNECT_INTERVAL: Duration = Duration::from_secs(30);
