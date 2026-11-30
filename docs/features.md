@@ -371,11 +371,14 @@ include those conditions. Row filters can search the route paths.
   view history.
 - **Command palette** (`:`) - fuzzy search over the full resource catalog, your
   saved bookmarks and workspaces, and the built-in commands (`ctx`, `helm`,
-  `workloads`, `ns-resources`, `pulse`, `xray`, `explain`, `timeline`, `gitops`, `argocd`, `adjacent`, `users`, `groups`, `policy`, `can-i`, `journal`,
-  `debug`,
-  `debug-clean`, `bundle`, `bundle-save`, `snapshot`, `snapshots`, `diff`,
-  `events`, `pf`, `notify`, `find`, `vlogs`, `rightsize`, `fleet`, `skin`,
-  `reload`, `config`, `info`). `:` and `?` open the palette and help from every
+  `workloads`, `ns-resources`, `api-resources`, `pulse`, `xray`, `explain`,
+  `timeline`, `rollout-history`, `gitops`, `argocd`, `adjacent`, `users`,
+  `groups`, `policy`, `can-i`, `journal`, `debug`, `debug-clean`, `bundle`,
+  `bundle-save`, `snapshot`, `snapshots`, `dir`, `diff`, `events`, `pf`,
+  `notify`, `find`, `vlogs`, `rightsize`, `fleet`, `skin`, `mouse`, `layout`,
+  `reload`, `config`, `info`, `check-update`, `pvc-explore`, `pvc-clean`,
+  `plugin-activity`, `quit`). Use `:quit` (`:q`) to exit. `:` and `?` open the
+  palette and help from every
   navigation screen, then close back to the screen where they were opened.
   `→` fills the highlighted suggestion into the command so you can keep typing
   a namespace, `@context`, or `/filter`.
@@ -573,7 +576,9 @@ include those conditions. Row filters can search the route paths.
   conditions (`Ready`, `Progressing`, `Degraded`, `Unavailable`, `Stalled`,
   `ScaledDown`, `Terminating`), and the whole row is tinted by it - so a
   workload whose pods are crashing or whose desired replicas aren't met reads
-  red/peach in the list, like k9s, instead of looking uniformly healthy.
+  red/peach in the list, like k9s, instead of looking uniformly healthy. Set
+  `cursor = "tint"` under `[skin]` to keep those row, badge, threshold, and
+  filter colors visible on the cursor row across every skin.
 - **Job execution status** distinguishes pending, running, suspended, failed,
   completing, completed, and terminating jobs. Failed jobs use the error color even when
   no pod is active.
@@ -617,6 +622,19 @@ include those conditions. Row filters can search the route paths.
   are hidden, one `⏎` away from their owner. `O` shows them too. `Ctrl+Z`
   judges each row by its kind's faults rule. Kinds missing from API discovery
   are skipped.
+- **API resources browser** (`Ctrl+A`, `:api-resources`, `:aliases`) -
+  a searchable table of all discovered listable Kubernetes resource types
+  (core, aggregated APIs, and CRDs) with NAME, ALIASES (API short names,
+  built-in shorthands, and user `[aliases]`), APIVERSION, SCOPE
+  (`Namespaced` or `Cluster`), and KIND columns, plus SCALABLE in wide mode
+  (`w`). Populated immediately from cached API discovery with no extra API
+  requests on open; `r` or `ctrl-r` re-runs API discovery in the background so
+  newly installed CRDs appear without restarting. `⏎` opens the selected
+  resource's view using its exact API group and version, and `esc` returns.
+  Filter, sort, copy, and view history work as in any table; keys, commands,
+  and plugins that act on objects are disabled on these rows, while
+  `target = "context"` plugins still run. Configured bookmark, workspace, and
+  plugin bindings take precedence over `Ctrl+A`.
 - **Namespace resources** (`:ns-resources [ns]`, `R` on a namespace row) -
   every namespaced kind from a fresh API discovery that has objects in the
   namespace, custom resources included, with KIND, GROUP, and COUNT columns.
@@ -740,10 +758,20 @@ include those conditions. Row filters can search the route paths.
   request sent while the controller is mid-reconcile isn't dropped. Neither asks first: the patch itself
   only requests a comparison. On an Application with automated sync, though,
   an OutOfSync result starts that sync right away, including its `prune` if
-  configured, just as the next periodic reconcile would. Sync-now patches the top-level `operation`
-  field. Sync-with-prune does the same with `prune: true`, so resources no
-  longer in Git are deleted; it asks first and is gated by `prune`
-  guardrails. A plain sync never prunes, even when `syncPolicy.automated.prune`
+  configured, just as the next periodic reconcile would. Sync-now reads the
+  live Application and patches its top-level `operation` field, copying
+  `spec.syncPolicy.syncOptions` and `spec.syncPolicy.retry` into the operation
+  as Argo CD's own sync endpoint does, and sets `initiatedBy.username` to
+  `sofka`. The patch is pinned to the fetched `resourceVersion` and retried on
+  conflict so concurrent policy edits are not overwritten. Like
+  `argocd app sync`, an Application whose operation is still pending or
+  running is refused with `another operation is already in progress`; in a
+  bulk sync the other Applications still sync.
+  Sync-with-prune does the same with `prune: true`, so resources no longer in
+  Git are deleted; it asks first and is gated by `prune` guardrails. Both sync
+  actions require `get` and `patch` RBAC permissions on Applications (including
+  child Applications and every bulk target). A plain sync never prunes, even
+  when `syncPolicy.automated.prune`
   is set, because that only applies to automated syncs. No `argocd` binary
   needed. Works with bulk multiselect. While a sync is requested or running,
   the Application's SYNC cell reads `Syncing`, then goes back to `Synced` or
@@ -864,6 +892,32 @@ include those conditions. Row filters can search the route paths.
   ApplicationSet table view carries its own curated columns: `STATUS` from the
   `ErrorOccurred` / `ResourcesUpToDate` conditions, `GENERATORS`, and
   `APPS` - the count of Applications produced.
+  For app-of-apps root Applications and ApplicationSets in the current cluster,
+  each listed child `Application` row reads that child Application's own live
+  sync and health state (showing `Syncing` while an operation is in flight and
+  `(suspended)` when auto-sync is suspended), and appends `(manifest OutOfSync)`,
+  `(manifest requires pruning)`, or `(syncing in parent)` when the parent
+  Application's own status reports drift or an in-flight selective sync on that
+  child manifest, while `Blocking` continues to reflect the parent's own status.
+  Row 0 (`Application/<name>` or `ApplicationSet/<name>`) shows `Syncing` while
+  an operation is in flight and accepts `t` to open the action menu for the
+  current Application or ApplicationSet itself (even when opened from a managed
+  object or when the Application targets a remote cluster). Press `space` on
+  managed resource rows to mark or unmark them (`esc` clears marks before
+  closing the view; marks stay separate from resource table marks). Press `t` on
+  a local child `Application` or `ApplicationSet` row — or on marked local child
+  `Application`s or `ApplicationSet`s — to open their action menu in place
+  (suspend, resume, refresh, hard refresh, sync now, or sync with prune for
+  Applications; suspend and resume for ApplicationSets) without leaving the
+  parent view. Press `s` on a managed resource row or marked managed resources
+  inside an Application to open the selective sync menu (`Sync selected` or
+  `Sync selected with prune`, with the usual confirmation and `prune`
+  guardrails), which patches `operation.sync.resources` on the current
+  Application (including remote-destination Applications) and marks targeted
+  rows as `Syncing` / `(syncing in parent)` while the sync runs. Once any patch
+  lands, the view refreshes quietly in place and follows syncing operations
+  every 2 seconds until they finish (pausing while an owned-child expansion
+  opened with `c` is open and resuming when it closes).
 - **Native Helm inspector** (`:helm` / `:hm`) - sofka decodes Helm's release
   storage Secrets directly (double base64 → gunzip → JSON, same as Helm) and
   lists one row per release at its latest revision, like `helm list`. `⏎` opens
@@ -942,7 +996,8 @@ include those conditions. Row filters can search the route paths.
 - **Shell failure recovery** keeps command errors visible until dismissed.
   A missing shell offers the built-in debug image prompt for the same target,
   without plugins. Creation requires explicit acceptance and obeys guardrails.
-- **Ephemeral debug containers** and **node debug pods** (`:debug`). See
+- **Ephemeral debug containers** and **node debug pods** (`:debug`, and
+  `:debug-clean` to delete node debugger pods launched this session). See
   [Debug containers and pods](debugging.md#debug-containers-and-pods).
 - **Logs** (`l`) - combined logs for marked pods, per-container on a pod, or aggregated across all matching
   pods on a workload/service, with filtering, previous-container logs, and

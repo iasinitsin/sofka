@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,7 @@ use kube::discovery::{ApiResource, Scope};
 use kube::runtime::{WatchStreamExt, utils::Backoff, watcher};
 use kube::{Client, Config, ResourceExt};
 use secrecy::ExposeSecret;
+use tokio::sync::Notify;
 use tokio::sync::mpsc::Sender;
 use tokio::task::JoinHandle;
 
@@ -32,12 +33,14 @@ pub(crate) mod oidc;
 mod proxy;
 mod table;
 
-pub(crate) fn build_client(
+pub(crate) async fn build_client(
     config: Config,
     allow_v1_client_cert: bool,
     no_tls_resumption: bool,
 ) -> Result<Client> {
-    build_exec_client(config, allow_v1_client_cert, no_tls_resumption).map(|built| built.client)
+    build_exec_client(config, allow_v1_client_cert, no_tls_resumption)
+        .await
+        .map(|built| built.client)
 }
 
 /// A client and the certificate an exec plugin issued for it.
@@ -69,7 +72,7 @@ impl ExecClient {
     }
 }
 
-pub(crate) fn build_exec_client(
+pub(crate) async fn build_exec_client(
     mut config: Config,
     allow_v1_client_cert: bool,
     no_tls_resumption: bool,
@@ -83,13 +86,13 @@ pub(crate) fn build_exec_client(
         // Authentication commands must not read from or write to the TUI terminal.
         exec.interactive_mode = Some(kube::config::ExecInteractiveMode::Never);
         command = exec_command_line(exec);
-        detach_exec(exec);
     }
     let (builder, certificate) = crate::legacy_tls::client_builder_with_certificate(
         config,
         allow_v1_client_cert,
         no_tls_resumption,
     )
+    .await
     .map_err(|error| match exec_auth_failure(error.as_ref(), &command) {
         Some(ExecAuthFailure::NeedsInput(needs)) => anyhow::Error::new(needs),
         Some(ExecAuthFailure::Message(message)) => anyhow::anyhow!(message),
@@ -164,6 +167,44 @@ enum ExecAuthFailure {
     Message(String),
 }
 
+fn contains_ascii_word(haystack: &str, word: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = haystack[offset..].find(word) {
+        let start = offset + pos;
+        let end = start + word.len();
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+fn sanitize_exec_stderr(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let redacted = crate::redact::text(&text);
+    let clean = crate::diagnostics::printable(&redacted);
+    let collapsed = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    crate::text::ellipsize(&collapsed, 200)
+}
+
+fn exec_run_stderr<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a [u8]> {
+    if let Some(crate::legacy_tls::ExecAuthError::Run { stderr, .. }) =
+        error.downcast_ref::<crate::legacy_tls::ExecAuthError>()
+    {
+        return Some(stderr);
+    }
+    if let Some(kube::client::AuthError::AuthExecRun { out, .. }) =
+        error.downcast_ref::<kube::client::AuthError>()
+    {
+        return Some(&out.stderr);
+    }
+    None
+}
+
 fn exec_auth_failure(
     error: &(dyn std::error::Error + 'static),
     command: &str,
@@ -173,14 +214,12 @@ fn exec_auth_failure(
     }
     let mut source = Some(error);
     while let Some(error) = source {
-        if let Some(kube::client::AuthError::AuthExecRun { out, .. }) =
-            error.downcast_ref::<kube::client::AuthError>()
-        {
-            let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+        if let Some(raw_stderr) = exec_run_stderr(error) {
+            let stderr = String::from_utf8_lossy(raw_stderr).to_ascii_lowercase();
             // The prompt itself, not any mention of MFA: a rejected code or a
             // bad mfa_serial also says "MFA" but asks for nothing.
             let mfa = stderr.contains("enter mfa code");
-            return Some(if stderr.contains("sso") {
+            return Some(if contains_ascii_word(&stderr, "sso") {
                 ExecAuthFailure::Message(
                     "Authentication failed. Run 'aws sso login' for the active AWS profile, then retry."
                         .into(),
@@ -191,10 +230,16 @@ fn exec_auth_failure(
                     mfa,
                 })
             } else {
-                ExecAuthFailure::Message(
+                let detail = sanitize_exec_stderr(raw_stderr);
+                let message = if detail.is_empty() {
                     "Authentication command failed. Log in with your credential provider, then retry."
-                        .into(),
-                )
+                        .into()
+                } else {
+                    format!(
+                        "Authentication command failed: {detail}. Log in with your credential provider, then retry."
+                    )
+                };
+                ExecAuthFailure::Message(message)
             });
         }
         source = error.source();
@@ -225,6 +270,15 @@ pub fn exec_needs_input<'a>(
     None
 }
 
+fn is_shell_identifier(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 /// The exec plugin's command line, for telling the user what to run. The
 /// kubeconfig's `env` entries come first as assignments, since they can pick
 /// the profile the command runs with. This text ends up on screen and in the
@@ -235,13 +289,40 @@ pub fn exec_needs_input<'a>(
 fn exec_command_line(exec: &kube::config::ExecConfig) -> String {
     let redacted = crate::redact::REDACTED;
     let mut words = Vec::new();
-    for var in exec.env.iter().flatten() {
-        if let (Some(name), Some(value)) = (var.get("name"), var.get("value")) {
+    let env_entries: Vec<(&str, &str)> = exec
+        .env
+        .iter()
+        .flatten()
+        .filter_map(|var| {
+            let name = var.get("name")?.as_str();
+            let value = var.get("value")?.as_str();
+            if name.is_empty() || name.contains(['=', '\0']) {
+                return None;
+            }
+            Some((name, value))
+        })
+        .collect();
+    let needs_env_prefix = env_entries
+        .iter()
+        .any(|(name, _)| !is_shell_identifier(name));
+    if needs_env_prefix {
+        words.push("env".into());
+        words.push("--".into());
+    }
+    for (name, value) in env_entries {
+        if is_shell_identifier(name) {
             words.push(if crate::redact::is_credential_key(name) {
                 format!("{name}={redacted}")
             } else {
                 format!("{name}={}", shell_word(&crate::redact::credentials(value)))
             });
+        } else if crate::redact::is_credential_key(name) {
+            words.push(shell_word(&format!("{name}={redacted}")));
+        } else {
+            words.push(shell_word(&format!(
+                "{name}={}",
+                crate::redact::credentials(value)
+            )));
         }
     }
     words.extend(
@@ -251,8 +332,13 @@ fn exec_command_line(exec: &kube::config::ExecConfig) -> String {
     );
     let mut secret_next = false;
     for arg in exec.args.iter().flatten() {
-        if std::mem::take(&mut secret_next) {
+        if secret_next {
             words.push(redacted.into());
+            // A credential flag immediately following another credential flag
+            // (e.g. a boolean `--use-token` followed by `--password secret`)
+            // still carries a secret in the next word when it lacks `=`.
+            secret_next =
+                arg.starts_with('-') && crate::redact::is_credential_key(arg) && !arg.contains('=');
         } else if !arg.starts_with('-') || !crate::redact::is_credential_key(arg) {
             words.push(shell_word(&crate::redact::credentials(arg)));
         } else if let Some((flag, _)) = arg.split_once('=') {
@@ -277,51 +363,47 @@ fn shell_word(word: &str) -> String {
     }
 }
 
-#[cfg(unix)]
-static EXEC_WRAPPER: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-
 /// The argument that makes sofka run the rest of its arguments as a detached
 /// exec auth plugin. See [`run_detached`].
 pub const EXEC_DETACHED_ARG: &str = "--exec-detached";
 
-/// Drop the `NO_PROXY` entries kube-rs would refuse the kubeconfig over, and
-/// return a warning for each value that lost a non-empty entry.
+/// Inspect `NO_PROXY` / `no_proxy` without mutating the process environment
+/// and return a warning for each active variable that contains unrecognized
+/// non-empty entries.
+pub fn check_no_proxy_env() -> Vec<String> {
+    proxy::check_env()
+}
+
+/// Non-mutating compatibility wrapper around [`check_no_proxy_env`].
 ///
 /// # Safety
 ///
-/// Modifies the process environment, so call it before any other thread starts.
+/// Kept `unsafe` for signature compatibility with existing callers; does not
+/// modify the process environment.
 pub unsafe fn sanitize_no_proxy_env() -> Vec<String> {
-    // SAFETY: forwarded from the caller.
-    unsafe { proxy::sanitize_env() }
+    proxy::check_env()
 }
 
-/// Route exec auth plugins through `exe` so they run without a controlling
-/// terminal. Call once at startup with the sofka binary.
-pub fn detach_exec_plugins(exe: std::path::PathBuf) {
-    #[cfg(unix)]
-    let _ = EXEC_WRAPPER.set(exe);
-    #[cfg(not(unix))]
-    let _ = exe;
+#[cfg(unix)]
+static DETACH_EXEC_PLUGINS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+#[cfg(unix)]
+pub(crate) fn should_detach_exec_plugins() -> bool {
+    DETACH_EXEC_PLUGINS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Run the plugin through the sofka binary, which drops the controlling
-/// terminal first. kube-rs runs the plugin with stdin closed, but a plugin can
-/// still open /dev/tty for a prompt (the AWS CLI does for MFA codes). That
-/// prompt lands under the TUI and its read never finishes. Without a
-/// controlling terminal the open fails and the plugin exits with an error.
-fn detach_exec(exec: &mut kube::config::ExecConfig) {
-    #[cfg(unix)]
-    if let Some(wrapper) = EXEC_WRAPPER.get()
-        && let Some(command) = exec.command.take()
-    {
-        let mut args = vec![EXEC_DETACHED_ARG.to_string(), "--".into(), command];
-        args.extend(exec.args.take().unwrap_or_default());
-        exec.command = Some(wrapper.to_string_lossy().into_owned());
-        exec.args = Some(args);
-    }
-    #[cfg(not(unix))]
-    let _ = exec;
+/// Keep exec auth plugins in the current process group instead of calling
+/// `setsid()` per plugin. Used by the completion worker, which already runs
+/// inside its own detached session and kills `-pgid` on timeout/exit.
+#[cfg(unix)]
+pub fn keep_exec_plugins_in_process_group() {
+    DETACH_EXEC_PLUGINS.store(false, std::sync::atomic::Ordering::Relaxed);
 }
+
+/// Retained for startup call-site compatibility; exec auth plugins now detach
+/// directly via Unix `pre_exec(setsid)` without re-execing the sofka binary.
+pub fn detach_exec_plugins(_exe: std::path::PathBuf) {}
 
 /// Run `argv` in a new session with no controlling terminal, replacing this
 /// process. Only returns if the command cannot be started.
@@ -397,9 +479,7 @@ pub(crate) async fn authenticate_interactively_until(
         cluster: None,
         user: None,
     };
-    let config = kubeconfig::from_custom(kubeconfig, &options)
-        .await
-        .context("building config")?;
+    let config = kubeconfig::from_custom(kubeconfig, &options).context("building config")?;
     let exec = config
         .auth_info
         .exec
@@ -686,6 +766,14 @@ pub struct Kind {
     pub scalable: bool,
 }
 
+/// A discovered API resource with the metadata the `:api-resources` browser shows.
+#[derive(Clone)]
+pub struct DiscoveredResource {
+    pub kind: Kind,
+    pub short_names: Vec<String>,
+    pub listable: bool,
+}
+
 /// An `Api` for `ar` in `namespace`, where `""` means every namespace. A
 /// cluster-scoped resource ignores the namespace.
 pub fn dynamic_api(
@@ -756,8 +844,14 @@ pub struct Cluster {
     cli_context: Option<String>,
     /// lookup key (alias/plural/kind, lowercased) -> Kind
     registry: HashMap<String, Kind>,
+    /// Previous `registry` value for each active user alias (`None` when the
+    /// alias introduced a new key), so `:reload` can remove deleted aliases
+    /// and restore shadowed built-in/discovered entries.
+    user_alias_backups: HashMap<String, Option<Kind>>,
     /// stable, de-duplicated list of plural names for completion
     pub catalog: Vec<String>,
+    /// discovered resources with short names and list capability
+    discovered: Vec<DiscoveredResource>,
     /// False for the placeholder built by [`Cluster::disconnected`] when the
     /// current context is unreachable at launch — the app then starts in the
     /// context picker instead of a resource view.
@@ -766,10 +860,11 @@ pub struct Cluster {
     pub allow_v1_client_cert: bool,
     /// Disable TLS session resumption for all clients in this run.
     pub no_tls_resumption: bool,
-    /// Per-cluster support for Kubernetes streaming-list watch startup:
+    /// Per-API-group support for Kubernetes streaming-list watch startup:
     /// unknown, supported, or unsupported. Shared by all view watches so one
-    /// negotiation failure avoids retrying the extension on every switch.
-    streaming_lists: Arc<AtomicU8>,
+    /// aggregated API group rejecting `sendInitialEvents` only falls back for
+    /// that group without disabling streaming lists for core/built-in groups.
+    streaming_lists: Arc<StreamingLists>,
     pub child_kinds: Vec<Kind>,
     pub discovery_warnings: Vec<String>,
     pub discovery_fallback: Option<String>,
@@ -786,6 +881,58 @@ const STREAMING_UNSUPPORTED: u8 = 2;
 /// A streaming list sent nothing in time, as behind a proxy that buffers
 /// responses. Later watches start with a plain list, but may still stream.
 const STREAMING_STALLED: u8 = 3;
+
+#[derive(Default)]
+struct StreamingLists(std::sync::RwLock<HashMap<String, u8>>);
+
+impl StreamingLists {
+    fn get(&self, group: &str) -> u8 {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(group)
+            .copied()
+            .unwrap_or(STREAMING_UNKNOWN)
+    }
+
+    fn mark_unsupported(&self, group: &str) {
+        self.0
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(group.to_owned(), STREAMING_UNSUPPORTED);
+    }
+
+    /// Record that a streaming list stalled, unless the server rejected
+    /// streaming lists outright, which wins.
+    fn mark_stalled(&self, group: &str) {
+        let mut map = self.0.write().unwrap_or_else(|e| e.into_inner());
+        let state = map.entry(group.to_owned()).or_insert(STREAMING_UNKNOWN);
+        if *state != STREAMING_UNSUPPORTED {
+            *state = STREAMING_STALLED;
+        }
+    }
+
+    fn mark_supported_if_unknown(&self, group: &str) {
+        let mut map = self.0.write().unwrap_or_else(|e| e.into_inner());
+        map.entry(group.to_owned())
+            .and_modify(|state| {
+                if *state == STREAMING_UNKNOWN {
+                    *state = STREAMING_SUPPORTED;
+                }
+            })
+            .or_insert(STREAMING_SUPPORTED);
+    }
+}
+
+fn disconnected_client() -> Client {
+    let service = tower::service_fn(|_req: http::Request<kube::client::Body>| async {
+        Err::<http::Response<kube::client::Body>, std::io::Error>(std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "not connected to a cluster",
+        ))
+    });
+    Client::new(service, "default")
+}
 #[cfg(not(test))]
 const VERSION_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(test)]
@@ -880,46 +1027,15 @@ impl std::fmt::Display for MissingCurrentContext {
 
 impl std::error::Error for MissingCurrentContext {}
 
-fn require_current_context(config: &Kubeconfig) -> Result<()> {
-    if config.current_context.as_deref().is_none_or(str::is_empty) {
-        return Err(MissingCurrentContext.into());
-    }
-    Ok(())
-}
-
-fn startup_config(kubeconfig: Option<&Kubeconfig>, inferred: Result<Config>) -> Result<Config> {
-    inferred.or_else(|error| {
-        if let Some(kubeconfig) = kubeconfig {
-            require_current_context(kubeconfig)?;
-        }
-        Err(error).context("loading kubeconfig (is KUBECONFIG / ~/.kube/config present?)")
-    })
-}
-
 impl Cluster {
     pub async fn connect(allow_v1_client_cert: bool, no_tls_resumption: bool) -> Result<Self> {
-        let kubeconfig = Kubeconfig::read().ok();
-        let mut config = startup_config(
-            kubeconfig.as_ref(),
-            kubeconfig::infer().await.map_err(Into::into),
-        )?;
-        // The real kubeconfig current-context (if any) is what kubectl uses by
-        // default; pass it explicitly so shell-outs can't drift from us.
-        if let Some(kubeconfig) = &kubeconfig {
-            proxy::configure(&mut config, kubeconfig, None);
-        }
-        let context_namespace = kubeconfig
-            .as_ref()
-            .and_then(|config| context_namespace_from(config, config.current_context.as_deref()));
-        let cli_context = kubeconfig
-            .and_then(|config| config.current_context)
-            .filter(|context| !context.is_empty());
-        let context = cli_context.clone().unwrap_or_else(|| "default".into());
+        let loaded = kubeconfig::load(None)?;
         Self::from_config(
-            config,
-            context,
-            cli_context,
-            context_namespace,
+            loaded.config,
+            loaded.context,
+            loaded.cli_context,
+            loaded.cluster_name,
+            loaded.context_namespace,
             allow_v1_client_cert,
             no_tls_resumption,
         )
@@ -932,21 +1048,13 @@ impl Cluster {
         allow_v1_client_cert: bool,
         no_tls_resumption: bool,
     ) -> Result<Self> {
-        let kubeconfig = Kubeconfig::read().context("reading kubeconfig")?;
-        let opts = KubeConfigOptions {
-            context: Some(name.to_string()),
-            cluster: None,
-            user: None,
-        };
-        let mut config = kubeconfig::from_custom(kubeconfig.clone(), &opts)
-            .await
-            .with_context(|| format!("building config for context '{name}'"))?;
-        proxy::configure(&mut config, &kubeconfig, Some(name));
+        let loaded = kubeconfig::load(Some(name))?;
         Self::from_config(
-            config,
-            name.to_string(),
-            Some(name.to_string()),
-            context_namespace_from(&kubeconfig, Some(name)),
+            loaded.config,
+            loaded.context,
+            loaded.cli_context,
+            loaded.cluster_name,
+            loaded.context_namespace,
             allow_v1_client_cert,
             no_tls_resumption,
         )
@@ -957,6 +1065,7 @@ impl Cluster {
         config: Config,
         context: String,
         cli_context: Option<String>,
+        cluster_name: String,
         context_namespace: Option<String>,
         allow_v1_client_cert: bool,
         no_tls_resumption: bool,
@@ -968,11 +1077,11 @@ impl Cluster {
             client,
             certificate: exec_certificate,
         } = build_exec_client(config, allow_v1_client_cert, no_tls_resumption)
+            .await
             .context("building kube client")?;
         let credential_source = client.valid_until().is_some().then_some(source);
         let version_client = client.clone();
 
-        let cluster_name = cluster_name_for(&context).unwrap_or_default();
         let mut cluster = Self {
             client,
             context_namespace,
@@ -983,11 +1092,13 @@ impl Cluster {
             default_namespace,
             cli_context,
             registry: HashMap::new(),
+            user_alias_backups: HashMap::new(),
             catalog: Vec::new(),
+            discovered: Vec::new(),
             connected: true,
             allow_v1_client_cert,
             no_tls_resumption,
-            streaming_lists: Arc::new(AtomicU8::new(STREAMING_UNKNOWN)),
+            streaming_lists: Arc::new(StreamingLists::default()),
             child_kinds: Vec::new(),
             discovery_warnings: Vec::new(),
             discovery_fallback: None,
@@ -1024,8 +1135,8 @@ impl Cluster {
     /// A placeholder for launching when the current context's API server is
     /// unreachable (k9s drops you into the context picker in this situation
     /// instead of exiting). Identity fields come straight from the kubeconfig
-    /// so the header still names the broken context; the client points at the
-    /// configured server but nothing uses it until a real context connects.
+    /// so the header still names the broken context; the offline client fails
+    /// immediately without loading the OS TLS root store.
     /// `requested` is the `--context` flag when the failed connect targeted a
     /// named context, so the header names what the user asked for instead of
     /// the kubeconfig current-context.
@@ -1058,25 +1169,26 @@ impl Cluster {
                     .clone()
             })
             .unwrap_or_default();
-        let url = cluster_url
-            .parse()
-            .unwrap_or_else(|_| "http://127.0.0.1:8080".parse().expect("static url"));
-        let client = Client::try_from(Config::new(url)).expect("building offline client");
+        let client = disconnected_client();
         Self {
             client,
             cli_context: (!context.is_empty()).then(|| context.clone()),
-            context_namespace: context_namespace(&context),
+            context_namespace: kubeconfig
+                .as_ref()
+                .and_then(|k| context_namespace_from(k, Some(context.as_str()))),
             context,
             cluster_name,
             cluster_url,
             server_version: String::new(),
             default_namespace: "default".into(),
             registry: HashMap::new(),
+            user_alias_backups: HashMap::new(),
             catalog: Vec::new(),
+            discovered: Vec::new(),
             connected: false,
             allow_v1_client_cert: false,
             no_tls_resumption: false,
-            streaming_lists: Arc::new(AtomicU8::new(STREAMING_UNKNOWN)),
+            streaming_lists: Arc::new(StreamingLists::default()),
             child_kinds: Vec::new(),
             discovery_warnings: Vec::new(),
             discovery_fallback: None,
@@ -1091,16 +1203,17 @@ impl Cluster {
         *self.client.valid_until()
     }
 
-    /// A job that runs the exec plugin again and builds a client with the
-    /// certificate it returns, or `None` when the client has none to renew.
-    /// The plugin is a blocking subprocess, so run the job off the event loop.
+    /// An async job that runs the exec plugin again and builds a client with
+    /// the certificate it returns, or `None` when the client has none to renew.
     pub fn credential_renewal(
         &self,
-    ) -> Option<impl FnOnce() -> Result<ExecClient> + Send + 'static> {
+    ) -> Option<Pin<Box<dyn Future<Output = Result<ExecClient>> + Send>>> {
         let config = self.credential_source.clone()?;
         let allow_v1_client_cert = self.allow_v1_client_cert;
         let no_tls_resumption = self.no_tls_resumption;
-        Some(move || build_exec_client(config, allow_v1_client_cert, no_tls_resumption))
+        Some(Box::pin(async move {
+            build_exec_client(config, allow_v1_client_cert, no_tls_resumption).await
+        }))
     }
 
     /// Whether `renewed` presents the certificate this client already sends.
@@ -1124,6 +1237,12 @@ impl Cluster {
     /// sofka is connected to, even after an in-app `:ctx` switch.
     pub fn kubectl_context(&self) -> Option<&str> {
         self.cli_context.as_deref()
+    }
+
+    pub fn rename_cli_context(&mut self, old: &str, new: &str) {
+        if self.cli_context.as_deref() == Some(old) {
+            self.cli_context = Some(new.to_string());
+        }
     }
 
     /// All context names from the kubeconfig.
@@ -1166,11 +1285,37 @@ impl Cluster {
 
     /// Merge user-defined aliases (alias -> canonical) into the registry.
     pub fn add_aliases(&mut self, aliases: &HashMap<String, String>) {
-        for (alias, target) in aliases {
-            if let Some(k) = self.registry.get(&target.to_lowercase()).cloned() {
-                self.registry.insert(alias.to_lowercase(), k);
+        let resolved: Vec<(String, Kind)> = aliases
+            .iter()
+            .filter_map(|(alias, target)| {
+                self.registry
+                    .get(&target.to_lowercase())
+                    .cloned()
+                    .map(|k| (alias.to_lowercase(), k))
+            })
+            .collect();
+        for (alias, kind) in resolved {
+            self.user_alias_backups
+                .entry(alias.clone())
+                .or_insert_with(|| self.registry.get(&alias).cloned());
+            self.registry.insert(alias, kind);
+        }
+    }
+
+    /// Replace any previously applied user-defined aliases with `aliases`,
+    /// restoring built-in or discovered entries they shadowed.
+    pub fn set_user_aliases(&mut self, aliases: &HashMap<String, String>) {
+        for (alias, previous) in self.user_alias_backups.drain() {
+            match previous {
+                Some(kind) => {
+                    self.registry.insert(alias, kind);
+                }
+                None => {
+                    self.registry.remove(&alias);
+                }
             }
         }
+        self.add_aliases(aliases);
     }
 
     /// Index resource names and short names from API discovery.
@@ -1184,49 +1329,64 @@ impl Cluster {
 
     /// Rebuild the registry, catalog, child kinds and discovery warnings from
     /// a discovery result. User aliases are not carried over; re-apply them
-    /// with [`Self::add_aliases`].
+    /// with [`Self::set_user_aliases`] or [`Self::add_aliases`].
     pub fn apply_discovery(&mut self, discovery: Discovery) {
         let discovered = discovery.0;
         self.child_kinds = discovered.child_kinds;
         self.discovery_warnings = discovered.skipped;
         self.discovery_fallback = discovered.fallback;
         self.registry.clear();
+        self.user_alias_backups.clear();
         self.register_resources(discovered.resources);
     }
 
     fn register_resources(&mut self, mut resources: Vec<discovery::Resource>) {
-        // Higher priority groups claim short names first. Alphabetical group
-        // order makes collisions between equal-priority groups deterministic.
+        // Higher priority groups claim bare names, kinds, and short names
+        // first. Alphabetical group order makes collisions between
+        // equal-priority groups deterministic and consistent across bare names
+        // and short names.
         resources.sort_by(|a, b| {
             group_priority(&b.kind.ar.group)
                 .cmp(&group_priority(&a.kind.ar.group))
                 .then_with(|| a.kind.ar.group.cmp(&b.kind.ar.group))
                 .then_with(|| a.kind.ar.plural.cmp(&b.kind.ar.plural))
         });
-        let mut entries = Vec::new();
         let mut catalog = Vec::new();
+        self.discovered = resources
+            .iter()
+            .map(|r| DiscoveredResource {
+                kind: r.kind.clone(),
+                short_names: r.short_names.clone(),
+                listable: r.listable,
+            })
+            .collect();
         for resource in &resources {
             let kind = &resource.kind;
             let ar = &kind.ar;
             let plural = ar.plural.to_lowercase();
-            let kind_lc = ar.kind.to_lowercase();
+            if plural.is_empty() {
+                continue;
+            }
             catalog.push(plural.clone());
             if !ar.group.is_empty() {
                 let qualified = format!("{}.{}", plural, ar.group);
                 self.registry.insert(qualified.clone(), kind.clone());
                 catalog.push(qualified);
             }
-            entries.push((kind.clone(), plural, kind_lc));
         }
-        // Lowest priority first; later inserts overwrite, so the highest
-        // priority group ends up owning each bare plural/kind key.
-        // Deliberately a *stable* sort: groups tie on priority constantly, and
-        // insertion order is what decides which kind wins a shared key. An
-        // unstable sort would make `:` resolution vary between runs.
-        entries.sort_by_key(|(k, _, _)| group_priority(&k.ar.group));
-        for (kind, plural, kind_lc) in entries {
-            self.registry.insert(plural, kind.clone());
-            self.registry.insert(kind_lc, kind);
+        // Insert bare plurals and kinds in the same descending priority /
+        // ascending group order as short names, so bare names and short names
+        // always agree on which group owns a collision.
+        for resource in &resources {
+            let kind = &resource.kind;
+            let plural = kind.ar.plural.to_lowercase();
+            let kind_lc = kind.ar.kind.to_lowercase();
+            if !plural.is_empty() {
+                self.registry.entry(plural).or_insert_with(|| kind.clone());
+            }
+            if !kind_lc.is_empty() {
+                self.registry.entry(kind_lc).or_insert_with(|| kind.clone());
+            }
         }
         catalog.sort();
         catalog.dedup();
@@ -1252,6 +1412,37 @@ impl Cluster {
     pub fn resolve(&self, input: &str) -> Option<Kind> {
         let key = input.trim().trim_start_matches(':').to_lowercase();
         self.registry.get(&key).cloned()
+    }
+
+    /// Discovered API resources for the current cluster.
+    pub fn discovered_resources(&self) -> &[DiscoveredResource] {
+        &self.discovered
+    }
+
+    /// Working aliases (API short names, built-in shorthands, and user
+    /// `[aliases]`) that resolve to `kind`, sorted and deduplicated.
+    pub fn aliases_for(&self, kind: &Kind) -> Vec<String> {
+        let plural = kind.ar.plural.to_lowercase();
+        let singular = kind.ar.kind.to_lowercase();
+        let qualified = (!kind.ar.group.is_empty())
+            .then(|| format!("{plural}.{}", kind.ar.group.to_lowercase()));
+        let mut aliases: Vec<String> = self
+            .registry
+            .iter()
+            .filter(|(key, target)| {
+                target.ar.group == kind.ar.group
+                    && target.ar.version == kind.ar.version
+                    && target.ar.plural == kind.ar.plural
+                    && target.ar.kind == kind.ar.kind
+                    && *key != &plural
+                    && *key != &singular
+                    && qualified.as_ref() != Some(*key)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        aliases.sort();
+        aliases.dedup();
+        aliases
     }
 
     /// Resolve a kind within an API group, as an `ownerReference` names it
@@ -1315,9 +1506,15 @@ impl Cluster {
         generation: u64,
         tx: Sender<Msg>,
     ) -> JoinHandle<()> {
+        let watch_failed = Arc::new(AtomicBool::new(false));
+        let recovered_flag = Arc::new(AtomicBool::new(false));
+        let recovered_notify = Arc::new(Notify::new());
         let reconnecting = Arc::new(AtomicBool::new(false));
         let client = watch_status_client(
             self.client.clone(),
+            Arc::clone(&watch_failed),
+            Arc::clone(&recovered_flag),
+            Arc::clone(&recovered_notify),
             generation,
             tx.clone(),
             Arc::clone(&reconnecting),
@@ -1332,10 +1529,14 @@ impl Cluster {
         }
         spawn_watch_task(
             api,
+            kind.ar.group.clone(),
             kind.ar.plural.clone(),
             namespace.to_string(),
             cfg,
             Arc::clone(&self.streaming_lists),
+            watch_failed,
+            recovered_flag,
+            recovered_notify,
             reconnecting,
             generation,
             tx,
@@ -1407,10 +1608,14 @@ impl Cluster {
         let client = Client::new(service, self.default_namespace.clone());
         let task = spawn_watch_task(
             kind.api(client, ns),
+            kind.ar.group.clone(),
             kind.ar.plural.clone(),
             ns.to_string(),
             watcher::Config::default().any_semantic(),
             Arc::clone(&self.streaming_lists),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
             Arc::default(),
             1,
             tx,
@@ -1510,13 +1715,35 @@ pub async fn namespaced_kinds(client: &Client) -> Result<(Vec<Kind>, Vec<String>
     Ok((discovered.child_kinds, discovered.skipped))
 }
 
+fn is_gone_status(status: &kube::core::Status) -> bool {
+    status.code == 410 || status.reason == "Expired"
+}
+
 /// A watch error the watcher recovers from by itself: the resourceVersion the
 /// watch resumed from was already compacted away by etcd (HTTP 410 Gone,
 /// reason `Expired` — "too old resource version"). Routine on quiet resources
 /// with short compaction windows; the watcher re-lists and carries on.
 pub fn watch_error_is_benign(e: &watcher::Error) -> bool {
-    matches!(e, watcher::Error::WatchError(status)
-        if status.code == 410 || status.reason == "Expired")
+    match e {
+        watcher::Error::WatchError(status) => is_gone_status(status),
+        watcher::Error::WatchStartFailed(kube::Error::Api(status))
+        | watcher::Error::WatchFailed(kube::Error::Api(status)) => is_gone_status(status),
+        _ => false,
+    }
+}
+
+/// kube-runtime leaves `State::InitListed { resource_version }` intact when an
+/// HTTP 410 arrives during watch start/read rather than as an inline
+/// `WatchEvent::Error`, and only resets inline `WatchEvent::Error` on
+/// `code == 410`. Rebuild the watch stream whenever a gone/expired error would
+/// otherwise reuse the stale resourceVersion.
+fn needs_watch_reset(e: &watcher::Error) -> bool {
+    match e {
+        watcher::Error::WatchStartFailed(kube::Error::Api(status))
+        | watcher::Error::WatchFailed(kube::Error::Api(status)) => is_gone_status(status),
+        watcher::Error::WatchError(status) => status.code != 410 && is_gone_status(status),
+        _ => false,
+    }
 }
 
 /// Errors that specifically mean the API server rejected streaming-list
@@ -1595,8 +1822,17 @@ async fn poll_lists(
         let mut current = HashMap::with_capacity(objects.len());
         for obj in objects {
             let key = row_key(&obj);
-            let version = obj.metadata.resource_version.clone();
-            let changed = seen.remove(&key).is_none_or(|old| old != version);
+            let version = obj
+                .metadata
+                .resource_version
+                .clone()
+                .filter(|v| !v.is_empty());
+            // Virtual/metrics objects often carry no `resourceVersion`; always
+            // re-apply them instead of treating `None == None` as unchanged.
+            let changed = match (seen.remove(&key), &version) {
+                (Some(Some(old)), Some(new)) => old != *new,
+                _ => true,
+            };
             current.insert(key.clone(), version);
             if changed
                 && tx
@@ -1660,10 +1896,103 @@ async fn poll_lists(
     }
 }
 
+const MAX_WATCH_INSPECT_BYTES: usize = 64 * 1024;
+const GONE_BACKOFF_MIN: Duration = Duration::from_millis(200);
+const GONE_BACKOFF_MAX: Duration = Duration::from_secs(30);
+const GONE_BACKOFF_RESET: Duration = Duration::from_secs(60);
+
+#[derive(serde::Deserialize)]
+struct WatchEventHeader {
+    #[serde(rename = "type")]
+    event_type: Option<String>,
+}
+
+/// Inspects only the first newline-delimited JSON event read from a resumed
+/// watch stream so `WatchRecovered` is emitted only after an actual non-`ERROR`
+/// Kubernetes watch event (including `BOOKMARK`) succeeds on the body, never
+/// prematurely on HTTP 200 headers alone.
+struct WatchStatusBody {
+    inner: kube::client::Body,
+    failed: Arc<AtomicBool>,
+    recovered_flag: Arc<AtomicBool>,
+    recovered_notify: Arc<Notify>,
+    line_buf: Vec<u8>,
+    inspected: bool,
+}
+
+impl WatchStatusBody {
+    fn inspect_chunk(&mut self, data: &[u8]) {
+        if self.inspected {
+            return;
+        }
+        if let Some(nl) = memchr::memchr(b'\n', data) {
+            let line = if self.line_buf.is_empty() {
+                &data[..nl]
+            } else {
+                let take = nl.min(MAX_WATCH_INSPECT_BYTES.saturating_sub(self.line_buf.len()));
+                self.line_buf.extend_from_slice(&data[..take]);
+                &self.line_buf
+            };
+            let valid_event = serde_json::from_slice::<WatchEventHeader>(line)
+                .ok()
+                .and_then(|h| h.event_type)
+                .is_some_and(|t| {
+                    matches!(t.as_str(), "ADDED" | "MODIFIED" | "DELETED" | "BOOKMARK")
+                });
+            if valid_event && self.failed.swap(false, Ordering::AcqRel) {
+                self.recovered_flag.store(true, Ordering::Release);
+                self.recovered_notify.notify_one();
+            }
+            self.line_buf.clear();
+            self.line_buf.shrink_to_fit();
+            self.inspected = true;
+        } else if self.line_buf.len() + data.len() <= MAX_WATCH_INSPECT_BYTES {
+            self.line_buf.extend_from_slice(data);
+        } else {
+            // Valid >64 KiB ADDED/MODIFIED/DELETED events still emit
+            // WatchRecovered via `Event::Apply`/`Event::Delete` in
+            // `spawn_watch_task`; stop buffering without guessing from raw
+            // bytes so large non-JSON error pages cannot trigger false recovery.
+            self.line_buf.clear();
+            self.line_buf.shrink_to_fit();
+            self.inspected = true;
+        }
+    }
+}
+
+impl hyper::body::Body for WatchStatusBody {
+    type Data = hyper::body::Bytes;
+    type Error = kube::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<std::result::Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let poll = Pin::new(&mut self.inner).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(ref frame))) = poll
+            && let Some(data) = frame.data_ref()
+        {
+            self.inspect_chunk(data);
+        }
+        poll
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 /// `reconnecting` is set when a synced watch was cut. The resumed watch
 /// counts as a reconnect once its request succeeds.
 fn watch_status_client(
     client: Client,
+    failed: Arc<AtomicBool>,
+    recovered_flag: Arc<AtomicBool>,
+    recovered_notify: Arc<Notify>,
     generation: u64,
     tx: Sender<Msg>,
     reconnecting: Arc<AtomicBool>,
@@ -1671,6 +2000,9 @@ fn watch_status_client(
     let namespace = client.default_namespace().to_string();
     let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
         let client = client.clone();
+        let failed = Arc::clone(&failed);
+        let recovered_flag = Arc::clone(&recovered_flag);
+        let recovered_notify = Arc::clone(&recovered_notify);
         let tx = tx.clone();
         let reconnecting = Arc::clone(&reconnecting);
         async move {
@@ -1679,15 +2011,20 @@ fn watch_status_client(
             let resumed = params.get("watch").is_some_and(|v| v == "true")
                 && !params.get("sendInitialEvents").is_some_and(|v| v == "true");
             let response = client.send(request).await?;
-            // A quiet watch can recover without an object event. Streaming
-            // lists must first reach InitDone before they report recovery.
-            if resumed && response.status().is_success() {
-                let _ = tx.send(Msg::WatchRecovered { generation }).await;
-                if reconnecting.swap(false, Ordering::AcqRel) {
-                    let _ = tx.send(Msg::WatchReconnected { generation }).await;
-                }
+            let inspect = resumed && response.status().is_success();
+            if inspect && reconnecting.swap(false, Ordering::AcqRel) {
+                let _ = tx.send(Msg::WatchReconnected { generation }).await;
             }
-            Ok::<_, kube::Error>(response)
+            let (parts, body) = response.into_parts();
+            let wrapped = WatchStatusBody {
+                inner: body,
+                failed,
+                recovered_flag,
+                recovered_notify,
+                line_buf: Vec::new(),
+                inspected: !inspect,
+            };
+            Ok::<_, kube::Error>(http::Response::from_parts(parts, wrapped))
         }
     });
     Client::new(service, namespace)
@@ -1696,16 +2033,20 @@ fn watch_status_client(
 #[allow(clippy::too_many_arguments)]
 fn spawn_watch_task(
     api: Api<DynamicObject>,
+    group: String,
     kind: String,
     ns: String,
     cfg: watcher::Config,
-    streaming_lists: Arc<AtomicU8>,
+    streaming_lists: Arc<StreamingLists>,
+    watch_failed: Arc<AtomicBool>,
+    recovered_flag: Arc<AtomicBool>,
+    recovered_notify: Arc<Notify>,
     reconnecting: Arc<AtomicBool>,
     generation: u64,
     tx: Sender<Msg>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let streaming_state = streaming_lists.load(Ordering::Acquire);
+        let streaming_state = streaming_lists.get(&group);
         let mut using_streaming =
             !matches!(streaming_state, STREAMING_UNSUPPORTED | STREAMING_STALLED);
         let mut initializing = true;
@@ -1721,16 +2062,19 @@ fn spawn_watch_task(
         }
         .at("0");
         let mut polled = None;
-        let mut stream = watcher(
-            api.clone(),
-            if using_streaming {
-                cfg.clone().streaming_lists()
-            } else {
-                cfg.clone()
-            },
-        )
-        .modify(|obj| obj.managed_fields_mut().clear())
-        .boxed();
+        let build_stream = |using_streaming: bool| {
+            watcher(
+                api.clone(),
+                if using_streaming {
+                    cfg.clone().streaming_lists()
+                } else {
+                    cfg.clone()
+                },
+            )
+            .modify(|obj| obj.managed_fields_mut().clear())
+            .boxed()
+        };
+        let mut stream = build_stream(using_streaming);
         crate::log_info!(
             "watch.start",
             kind = kind,
@@ -1742,7 +2086,8 @@ fn spawn_watch_task(
         }
 
         let mut backoff = watcher::DefaultBackoff::default();
-        let mut failed = false;
+        let mut gone_delay = Duration::ZERO;
+        let mut last_gone: Option<Instant> = None;
         let mut last_cut: Option<Instant> = None;
         // The server expired the watch, so a re-list follows.
         let mut relist_due = false;
@@ -1760,11 +2105,24 @@ fn spawn_watch_task(
         let mut list_forbidden = false;
         loop {
             // `None` when the streaming list sent nothing before the deadline.
-            let next = match first_data {
-                Some(deadline) => tokio::time::timeout_at(deadline.into(), stream.next())
-                    .await
-                    .ok(),
-                None => Some(stream.next().await),
+            let next = loop {
+                if recovered_flag.swap(false, Ordering::AcqRel)
+                    && tx.send(Msg::WatchRecovered { generation }).await.is_err()
+                {
+                    return;
+                }
+                let deadline = async {
+                    match first_data {
+                        Some(at) => tokio::time::sleep_until(at.into()).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = recovered_notify.notified() => continue,
+                    event = stream.next() => break Some(event),
+                    () = deadline => break None,
+                }
             };
             let fallback = match &next {
                 None => Some("no data from the streaming list"),
@@ -1780,14 +2138,12 @@ fn spawn_watch_task(
                 stalled = next.is_none();
                 first_data = None;
                 if stalled {
-                    mark_stalled(&streaming_lists);
+                    streaming_lists.mark_stalled(&group);
                 } else {
-                    streaming_lists.store(STREAMING_UNSUPPORTED, Ordering::Release);
+                    streaming_lists.mark_unsupported(&group);
                 }
                 using_streaming = false;
-                stream = watcher(api.clone(), cfg.clone())
-                    .modify(|obj| obj.managed_fields_mut().clear())
-                    .boxed();
+                stream = build_stream(false);
                 continue;
             }
             if stalled
@@ -1805,9 +2161,7 @@ fn spawn_watch_task(
                 stalled = false;
                 list_forbidden = true;
                 using_streaming = true;
-                stream = watcher(api.clone(), cfg.clone().streaming_lists())
-                    .modify(|obj| obj.managed_fields_mut().clear())
-                    .boxed();
+                stream = build_stream(true);
                 continue;
             }
             let Some(Some(event)) = next else {
@@ -1815,6 +2169,11 @@ fn spawn_watch_task(
             };
             if !matches!(event, Ok(watcher::Event::Init)) {
                 first_data = None;
+            }
+            if recovered_flag.swap(false, Ordering::AcqRel)
+                && tx.send(Msg::WatchRecovered { generation }).await.is_err()
+            {
+                break;
             }
             // kube's watcher would only retry the refused watch, so a list
             // that RBAC allows takes over as a poll. If the list is refused
@@ -1833,20 +2192,26 @@ fn spawn_watch_task(
                 }
             }
             // Initialisation events can repeat before each failed list request.
-            // Reset the delay only after the watch makes progress.
+            // Reset the error backoff after progress; only reset 410 backoff
+            // once real post-list watch events arrive so a tight 410 loop
+            // cannot spin between InitDone and Gone.
             if matches!(
                 event,
-                Ok(watcher::Event::Apply(_) | watcher::Event::Delete(_) | watcher::Event::InitDone)
+                Ok(watcher::Event::Apply(_) | watcher::Event::Delete(_))
             ) {
                 backoff.reset();
+                gone_delay = Duration::ZERO;
+                last_gone = None;
+            } else if matches!(event, Ok(watcher::Event::InitDone)) {
+                backoff.reset();
             }
-            if failed
-                && (matches!(
-                    event,
-                    Ok(watcher::Event::Apply(_) | watcher::Event::Delete(_))
-                ) || (using_streaming && matches!(event, Ok(watcher::Event::InitDone))))
+            if (matches!(
+                event,
+                Ok(watcher::Event::Apply(_) | watcher::Event::Delete(_))
+            ) || (using_streaming && matches!(event, Ok(watcher::Event::InitDone))))
+                && watch_failed.swap(false, Ordering::AcqRel)
             {
-                failed = false;
+                recovered_flag.store(false, Ordering::Release);
                 if tx.send(Msg::WatchRecovered { generation }).await.is_err() {
                     break;
                 }
@@ -1881,33 +2246,39 @@ fn spawn_watch_task(
                     // A re-list after the cut already counts as a reconnect.
                     reconnecting.store(false, Ordering::Release);
                     if using_streaming {
-                        // Unsupported is sticky if two startup watches
-                        // negotiate concurrently and only one endpoint
-                        // rejects the extension.
-                        let _ = streaming_lists.compare_exchange(
-                            STREAMING_UNKNOWN,
-                            STREAMING_SUPPORTED,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        );
+                        streaming_lists.mark_supported_if_unknown(&group);
                     }
                     Msg::Synced { generation }
                 }
-                // The watcher heals a desync by re-listing on its own
-                // (the stream continues with Init/…/InitDone), so the
-                // "too old resource version: Expired" error is routine —
-                // the sync dot already shows the re-list. No error flash.
+                // The watcher heals a desync by re-listing (or we rebuild the
+                // stream when HTTP 410 arrived on WatchStartFailed/WatchFailed
+                // where kube-runtime keeps the expired resourceVersion). Apply
+                // bounded exponential backoff so broken servers returning
+                // immediate 410s cannot spin in a tight loop.
                 Err(e) if watch_error_is_benign(&e) => {
                     crate::log_debug!("watch.desync", kind = kind, error = e);
-                    // The watcher re-lists only on a 410. Another expired
-                    // status resumes the watch, which may stay silent.
-                    if matches!(&e, watcher::Error::WatchError(status) if status.code == 410) {
-                        relist_due = true;
-                        // The re-list may stall behind a buffering proxy too,
-                        // unless a plain list is not allowed here.
-                        if using_streaming && !list_forbidden {
-                            first_data = Some(Instant::now() + STREAMING_FIRST_DATA_TIMEOUT);
-                        }
+                    if needs_watch_reset(&e) {
+                        stream = build_stream(using_streaming);
+                    }
+                    if last_gone.is_some_and(|t| t.elapsed() >= GONE_BACKOFF_RESET) {
+                        gone_delay = Duration::ZERO;
+                    }
+                    gone_delay = if gone_delay.is_zero() {
+                        GONE_BACKOFF_MIN
+                    } else {
+                        (gone_delay * 2).min(GONE_BACKOFF_MAX)
+                    };
+                    last_gone = Some(Instant::now());
+                    tokio::select! {
+                        _ = tokio::time::sleep(gone_delay) => {}
+                        _ = tx.closed() => break,
+                    }
+                    // Every expired watch lists again, and that list may
+                    // stall behind a buffering proxy too, unless a plain
+                    // list is not allowed here.
+                    relist_due = true;
+                    if using_streaming && !list_forbidden {
+                        first_data = Some(Instant::now() + STREAMING_FIRST_DATA_TIMEOUT);
                     }
                     continue;
                 }
@@ -1920,7 +2291,7 @@ fn spawn_watch_task(
                 Err(e)
                     if !listing
                         && !relist_due
-                        && !failed
+                        && !watch_failed.load(Ordering::Acquire)
                         && watch_stream_cut(&e)
                         && last_cut.is_none_or(|at| at.elapsed() >= QUIET_RECONNECT_INTERVAL) =>
                 {
@@ -1931,7 +2302,8 @@ fn spawn_watch_task(
                 }
                 Err(e) => {
                     crate::log_warn!("watch.error", kind = kind, error = e);
-                    failed = true;
+                    watch_failed.store(true, Ordering::Release);
+                    recovered_flag.store(false, Ordering::Release);
                     retry_delay = Some(backoff.next().unwrap_or(Duration::from_secs(30)));
                     Msg::WatchError {
                         generation,
@@ -1964,19 +2336,6 @@ const STREAMING_FIRST_DATA_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(test)]
 const STREAMING_FIRST_DATA_TIMEOUT: Duration = Duration::from_millis(300);
 
-/// Record that a streaming list stalled, unless the server rejected streaming
-/// lists outright, which wins.
-fn mark_stalled(streaming_lists: &AtomicU8) {
-    for state in [STREAMING_UNKNOWN, STREAMING_SUPPORTED] {
-        let _ = streaming_lists.compare_exchange(
-            state,
-            STREAMING_STALLED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-    }
-}
-
 /// How long a watch must stay connected for a cut to count as routine.
 const QUIET_RECONNECT_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -1990,15 +2349,18 @@ fn watch_stream_cut(error: &watcher::Error) -> bool {
 }
 
 /// Higher wins when two API groups expose the same bare plural/kind (e.g.
-/// core `pods` should beat `pods.metrics.k8s.io`).
+/// core `pods` should beat `pods.metrics.k8s.io`, and built-in Kubernetes API
+/// groups should beat third-party CRDs).
 fn group_priority(group: &str) -> u8 {
     match group {
         "" => 100, // core/v1
         "apps" => 90,
         "batch" => 85,
         "networking.k8s.io" => 80,
-        "rbac.authorization.k8s.io" | "storage.k8s.io" | "policy" => 75,
-        "metrics.k8s.io" => 0, // virtual metrics API — never shadow real kinds
+        "rbac.authorization.k8s.io" | "storage.k8s.io" | "policy" | "autoscaling" => 75,
+        "metrics.k8s.io" | "custom.metrics.k8s.io" | "external.metrics.k8s.io" => 0,
+        "extensions" => 65,
+        g if g.ends_with(".k8s.io") => 70,
         _ => 50,
     }
 }
@@ -2147,8 +2509,10 @@ impl Cluster {
             allow_v1_client_cert: false,
             no_tls_resumption: false,
             registry: HashMap::new(),
+            user_alias_backups: HashMap::new(),
             catalog: Vec::new(),
-            streaming_lists: Arc::new(AtomicU8::new(STREAMING_UNKNOWN)),
+            discovered: Vec::new(),
+            streaming_lists: Arc::new(StreamingLists::default()),
             child_kinds: Vec::new(),
             discovery_warnings: Vec::new(),
             discovery_fallback: None,
@@ -2222,7 +2586,12 @@ impl Cluster {
         };
         cluster
             .registry
-            .insert("events.events.k8s.io".to_string(), events_k8s_io);
+            .insert("events.events.k8s.io".to_string(), events_k8s_io.clone());
+        cluster.discovered.push(DiscoveredResource {
+            kind: events_k8s_io,
+            short_names: Vec::new(),
+            listable: true,
+        });
         cluster
     }
 
@@ -2270,11 +2639,21 @@ impl Cluster {
         if namespaced {
             self.child_kinds.push(k.clone());
         }
+        self.discovered
+            .retain(|r| !(r.kind.ar.group == group && r.kind.ar.kind == kind));
+        self.discovered.push(DiscoveredResource {
+            kind: k.clone(),
+            short_names: Vec::new(),
+            listable: true,
+        });
+        self.user_alias_backups.remove(&kind.to_lowercase());
+        self.user_alias_backups.remove(&plural);
         self.registry.insert(kind.to_lowercase(), k.clone());
         self.registry.insert(plural.clone(), k.clone());
         self.catalog.push(plural.clone());
         if !group.is_empty() {
             let qualified = format!("{plural}.{group}");
+            self.user_alias_backups.remove(&qualified);
             self.registry.insert(qualified.clone(), k);
             self.catalog.push(qualified);
         }
@@ -2302,7 +2681,15 @@ impl Cluster {
 
     /// The discovery a real cluster serving this fixture's kinds would return.
     pub fn fake_discovery(&self) -> Discovery {
-        let mut resources: Vec<discovery::Resource> = Vec::new();
+        let mut resources: Vec<discovery::Resource> = self
+            .discovered
+            .iter()
+            .map(|r| discovery::Resource {
+                kind: r.kind.clone(),
+                short_names: r.short_names.clone(),
+                listable: r.listable,
+            })
+            .collect();
         for kind in self.registry.values() {
             if !resources
                 .iter()
@@ -2328,6 +2715,8 @@ impl Cluster {
     pub fn unregister_kind(&mut self, group: &str, kind: &str) {
         self.registry
             .retain(|_, k| !(k.ar.group == group && k.ar.kind == kind));
+        self.discovered
+            .retain(|r| !(r.kind.ar.group == group && r.kind.ar.kind == kind));
     }
 }
 
@@ -2411,11 +2800,12 @@ pub(crate) mod tests {
                 current_context,
                 ..Default::default()
             };
-            let error = super::startup_config(
-                Some(&config),
-                Err(anyhow::anyhow!("in-cluster credentials unavailable")),
+            let error = super::kubeconfig::infer_with(
+                || Ok::<_, anyhow::Error>(config),
+                || Err::<kube::Config, _>(anyhow::anyhow!("in-cluster credentials unavailable")),
             )
-            .unwrap_err();
+            .err()
+            .unwrap();
             assert!(error.is::<super::MissingCurrentContext>());
             let message = error.to_string();
             assert!(message.starts_with("no current-context in "));
@@ -2447,12 +2837,19 @@ pub(crate) mod tests {
             let mut inferred = kube::Config::new("https://127.0.0.1:6443".parse().unwrap());
             inferred.default_namespace = "service-account-namespace".into();
             inferred.auth_info.token_file = Some("/service-account/token".into());
-            let config = super::startup_config(Some(&kubeconfig), Ok(inferred)).unwrap();
-            assert_eq!(config.default_namespace, "service-account-namespace");
+            let loaded = super::kubeconfig::infer_with(
+                || Ok::<_, anyhow::Error>(kubeconfig),
+                || Ok::<_, anyhow::Error>(inferred),
+            )
+            .unwrap();
+            assert_eq!(loaded.config.default_namespace, "service-account-namespace");
             assert_eq!(
-                config.auth_info.token_file.as_deref(),
+                loaded.config.auth_info.token_file.as_deref(),
                 Some("/service-account/token")
             );
+            assert_eq!(loaded.cli_context, None);
+            assert_eq!(loaded.context_namespace, None);
+            assert!(loaded.cluster_name.is_empty());
         }
     }
 
@@ -2462,14 +2859,24 @@ pub(crate) mod tests {
             current_context: Some("prod".into()),
             ..Default::default()
         };
-        for kubeconfig in [None, Some(&configured)] {
-            let error =
-                super::startup_config(kubeconfig, Err(anyhow::anyhow!("invalid certificate data")))
-                    .unwrap_err();
-            assert!(!error.is::<super::MissingCurrentContext>());
-            assert!(error.to_string().starts_with("loading kubeconfig"));
-            assert_eq!(error.root_cause().to_string(), "invalid certificate data");
-        }
+        let err = super::kubeconfig::infer_with(
+            || Err::<kube::config::Kubeconfig, _>(anyhow::anyhow!("invalid certificate data")),
+            || Err::<kube::Config, _>(anyhow::anyhow!("not in cluster")),
+        )
+        .err()
+        .unwrap();
+        assert!(!err.is::<super::MissingCurrentContext>());
+        assert!(err.to_string().starts_with("loading kubeconfig"));
+        assert_eq!(err.root_cause().to_string(), "invalid certificate data");
+
+        let err = super::kubeconfig::infer_with(
+            || Ok::<_, anyhow::Error>(configured),
+            || Err::<kube::Config, _>(anyhow::anyhow!("not in cluster")),
+        )
+        .err()
+        .unwrap();
+        assert!(!err.is::<super::MissingCurrentContext>());
+        assert!(err.to_string().starts_with("loading kubeconfig"));
     }
 
     #[cfg(unix)]
@@ -2485,7 +2892,10 @@ pub(crate) mod tests {
                 }))
                 .unwrap(),
             );
-            let error = super::build_client(config, false, false).err().unwrap();
+            let error = super::build_client(config, false, false)
+                .await
+                .err()
+                .unwrap();
             assert_eq!(
                 error.to_string(),
                 "Authentication failed. Run 'aws sso login' for the active AWS profile, then retry.",
@@ -2650,16 +3060,129 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[test]
     fn mfa_errors_that_asked_for_nothing_are_not_input_requests() {
-        for stderr in [
-            "An error occurred (AccessDenied) when calling the AssumeRole operation: MultiFactorAuthentication failed with invalid MFA one time pass code.",
-            "The mfa_serial in profile prod is not a valid ARN",
+        for (stderr, expected_snippet) in [
+            (
+                "An error occurred (AccessDenied) when calling the AssumeRole operation: MultiFactorAuthentication failed with invalid MFA one time pass code.",
+                "AccessDenied",
+            ),
+            (
+                "The mfa_serial in profile prod is not a valid ARN",
+                "mfa_serial",
+            ),
         ] {
-            assert_eq!(
-                exec_auth_message(&exec_run_failure(stderr)).unwrap(),
-                "Authentication command failed. Log in with your credential provider, then retry.",
-                "{stderr}"
+            let failure =
+                super::exec_auth_failure(&exec_run_failure(stderr), "aws eks get-token").unwrap();
+            let super::ExecAuthFailure::Message(message) = failure else {
+                panic!("expected Message, got NeedsInput for {stderr}");
+            };
+            assert!(
+                message.starts_with("Authentication command failed: "),
+                "{message}"
+            );
+            assert!(message.contains(expected_snippet), "{message}");
+            assert!(
+                message.ends_with("Log in with your credential provider, then retry."),
+                "{message}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_auth_failure_matches_sso_on_word_boundaries_and_sanitizes_stderr() {
+        // Substrings containing "sso" inside other words must NOT suggest `aws sso login`.
+        for non_sso in [
+            "No role associated with profile prod",
+            "Session dissolved unexpectedly",
+            "password rejected for user",
+        ] {
+            let msg = exec_auth_message(&exec_run_failure(non_sso)).unwrap();
+            assert!(!msg.contains("aws sso login"), "{non_sso}: {msg}");
+            assert!(
+                msg.contains("Log in with your credential provider"),
+                "{non_sso}: {msg}"
+            );
+            assert!(msg.contains(non_sso), "{non_sso}: {msg}");
+        }
+        // Genuine word-bounded SSO errors still suggest `aws sso login`.
+        for sso in [
+            "Error loading SSO Token: expired",
+            "aws-sso login required",
+            "sso: unauthorized",
+        ] {
+            let msg = exec_auth_message(&exec_run_failure(sso)).unwrap();
+            assert!(msg.contains("aws sso login"), "{sso}: {msg}");
+        }
+        // Control characters and credentials in stderr are sanitized/redacted.
+        let leaky = "\x1b[31mLogin failed\x1b[0m: token=super-secret-value\nBearer eyJabcdef";
+        let msg = exec_auth_message(&exec_run_failure(leaky)).unwrap();
+        assert!(msg.contains("Login failed"), "{msg}");
+        assert!(!msg.contains('\x1b'), "{msg}");
+        assert!(!msg.contains("super-secret-value"), "{msg}");
+        assert!(!msg.contains("eyJabcdef"), "{msg}");
+    }
+
+    #[test]
+    fn exec_command_line_quotes_non_identifier_env_and_closes_secret_next_bypass() {
+        let exec: kube::config::ExecConfig = serde_json::from_value(serde_json::json!({
+            "command": "aws",
+            "args": [
+                "eks", "get-token",
+                "--use-token", "--password", "hunter2",
+                "--client-secret", "--token=inline-secret",
+                "--cluster", "prod"
+            ],
+            "env": [
+                {"name": "AWS_PROFILE", "value": "prod"},
+                {"name": "BAD;whoami", "value": "x"},
+                {"name": "MY-SECRET-TOKEN", "value": "topsecret"},
+                {"name": "DROP=ME", "value": "ignored"},
+                {"name": "", "value": "ignored"}
+            ]
+        }))
+        .unwrap();
+        let line = super::exec_command_line(&exec);
+        assert!(
+            line.starts_with(
+                "env -- AWS_PROFILE=prod 'BAD;whoami=x' 'MY-SECRET-TOKEN=«redacted»' aws "
+            ),
+            "{line}"
+        );
+        for leaked in ["hunter2", "inline-secret", "topsecret", "DROP=ME"] {
+            assert!(!line.contains(leaked), "{line}");
+        }
+        assert!(line.ends_with("--cluster prod"), "{line}");
+    }
+
+    #[test]
+    fn exec_command_line_places_env_terminator_before_leading_dash_env_name() {
+        let exec: kube::config::ExecConfig = serde_json::from_value(serde_json::json!({
+            "command": "aws",
+            "args": ["eks", "get-token"],
+            "env": [
+                {"name": "-S echo pwned ", "value": "x"},
+                {"name": "AWS_PROFILE", "value": "prod"}
+            ]
+        }))
+        .unwrap();
+        let line = super::exec_command_line(&exec);
+        assert!(
+            line.starts_with("env -- '-S echo pwned =x' AWS_PROFILE=prod aws "),
+            "{line}"
+        );
+        assert!(!line.contains(" -- aws"), "{line}");
+    }
+
+    #[tokio::test]
+    async fn disconnected_cluster_is_infallible_and_fails_requests_with_not_connected() {
+        let cluster = Cluster::disconnected(Some("missing-ctx"));
+        assert!(!cluster.connected);
+        assert_eq!(cluster.context, "missing-ctx");
+        let err = cluster.client.apiserver_version().await.unwrap_err();
+        assert!(
+            err.to_string().contains("not connected to a cluster"),
+            "{err}"
+        );
     }
 
     use super::*;
@@ -2985,9 +3508,13 @@ clusters:
             (STREAMING_STALLED, STREAMING_STALLED),
             (STREAMING_UNSUPPORTED, STREAMING_UNSUPPORTED),
         ] {
-            let state = AtomicU8::new(before);
-            mark_stalled(&state);
-            assert_eq!(state.load(Ordering::Acquire), after, "from {before}");
+            let lists = StreamingLists::default();
+            if before != STREAMING_UNKNOWN {
+                lists.0.write().unwrap().insert("apps".into(), before);
+            }
+            lists.mark_stalled("apps");
+            assert_eq!(lists.get("apps"), after, "from {before}");
+            assert_eq!(lists.get(""), STREAMING_UNKNOWN, "other groups untouched");
         }
     }
 
@@ -3007,6 +3534,44 @@ clusters:
         }));
         assert!(!watch_error_is_benign(&forbidden));
         assert!(!watch_error_is_benign(&watcher::Error::NoResourceVersion));
+    }
+
+    #[test]
+    fn needs_watch_reset_covers_http_410_and_non_410_inline_expired() {
+        let gone_410 = kube::core::Status {
+            code: 410,
+            reason: "Expired".into(),
+            message: "too old resource version".into(),
+            ..Default::default()
+        };
+        let inline_expired_non_410 = kube::core::Status {
+            code: 500,
+            reason: "Expired".into(),
+            message: "too old resource version".into(),
+            ..Default::default()
+        };
+        let forbidden = kube::core::Status {
+            code: 403,
+            reason: "Forbidden".into(),
+            ..Default::default()
+        };
+
+        assert!(needs_watch_reset(&watcher::Error::WatchStartFailed(
+            kube::Error::Api(Box::new(gone_410.clone()))
+        )));
+        assert!(needs_watch_reset(&watcher::Error::WatchFailed(
+            kube::Error::Api(Box::new(gone_410.clone()))
+        )));
+        assert!(needs_watch_reset(&watcher::Error::WatchError(Box::new(
+            inline_expired_non_410
+        ))));
+        assert!(!needs_watch_reset(&watcher::Error::WatchError(Box::new(
+            gone_410
+        ))));
+        assert!(!needs_watch_reset(&watcher::Error::WatchError(Box::new(
+            forbidden
+        ))));
+        assert!(!needs_watch_reset(&watcher::Error::NoResourceVersion));
     }
 
     #[test]
@@ -3120,9 +3685,7 @@ clusters:
             .await;
             let cluster = watch_cluster(&url);
             if !streaming {
-                cluster
-                    .streaming_lists
-                    .store(STREAMING_UNSUPPORTED, Ordering::Release);
+                cluster.streaming_lists.mark_unsupported("");
             }
             let kind = cluster.resolve("pods").unwrap();
             let (tx, mut rx) = tokio::sync::mpsc::channel(16);
@@ -3162,10 +3725,7 @@ clusters:
         let task = cluster.spawn_watch(&kind, "default", None, None, 1, tx);
         assert_eq!(receive_watch_result(rx).await, (1, true));
         task.abort();
-        assert_eq!(
-            cluster.streaming_lists.load(Ordering::Acquire),
-            STREAMING_SUPPORTED
-        );
+        assert_eq!(cluster.streaming_lists.get(""), STREAMING_SUPPORTED);
         assert!(requests.lock().unwrap()[0].contains("sendInitialEvents=true"));
     }
 
@@ -3229,10 +3789,7 @@ clusters:
         let task = cluster.spawn_watch(&kind, "default", None, None, 1, tx);
         assert_eq!(receive_watch_result(rx).await, (1, true));
         task.abort();
-        assert_eq!(
-            cluster.streaming_lists.load(Ordering::Acquire),
-            STREAMING_UNSUPPORTED
-        );
+        assert_eq!(cluster.streaming_lists.get(""), STREAMING_UNSUPPORTED);
         let requests = requests.lock().unwrap();
         assert!(requests[0].contains("sendInitialEvents=true"));
         assert!(!requests[1].contains("sendInitialEvents=true"));
@@ -3253,10 +3810,7 @@ clusters:
         let task = cluster.spawn_watch(&kind, "default", None, None, 1, tx);
         assert_eq!(receive_watch_result(rx).await, (1, true));
         task.abort();
-        assert_eq!(
-            cluster.streaming_lists.load(Ordering::Acquire),
-            STREAMING_UNSUPPORTED
-        );
+        assert_eq!(cluster.streaming_lists.get(""), STREAMING_UNSUPPORTED);
         let requests = requests.lock().unwrap();
         assert!(requests[0].contains("sendInitialEvents=true"));
         assert!(!requests[1].contains("sendInitialEvents=true"));
@@ -3288,9 +3842,7 @@ clusters:
             let (url, requests) = mock_watch_server(responses).await;
             let cluster = watch_cluster(&url);
             if !streaming {
-                cluster
-                    .streaming_lists
-                    .store(STREAMING_UNSUPPORTED, Ordering::Release);
+                cluster.streaming_lists.mark_unsupported("");
             }
             let kind = cluster.resolve("pods").unwrap();
             let (tx, mut rx) = tokio::sync::mpsc::channel(16);
@@ -3337,7 +3889,7 @@ clusters:
             );
             assert_eq!(deleted, ["default/a"]);
             assert_eq!(
-                cluster.streaming_lists.load(Ordering::Acquire),
+                cluster.streaming_lists.get(""),
                 if streaming {
                     STREAMING_UNKNOWN
                 } else {
@@ -3386,10 +3938,7 @@ clusters:
             }
         }
         task.abort();
-        assert_eq!(
-            cluster.streaming_lists.load(Ordering::Acquire),
-            STREAMING_UNKNOWN
-        );
+        assert_eq!(cluster.streaming_lists.get(""), STREAMING_UNKNOWN);
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
         assert!(requests[0].contains("watch=true"));
@@ -3402,6 +3951,360 @@ clusters:
         assert!(group_priority("") > group_priority("metrics.k8s.io"));
         assert!(group_priority("apps") > group_priority("metrics.k8s.io"));
         assert!(group_priority("") > group_priority("apps"));
+        assert_eq!(group_priority("custom.metrics.k8s.io"), 0);
+        assert_eq!(group_priority("external.metrics.k8s.io"), 0);
+        // All built-in Kubernetes API groups outrank third-party CRDs.
+        for builtin in [
+            "autoscaling",
+            "extensions",
+            "coordination.k8s.io",
+            "apiextensions.k8s.io",
+            "events.k8s.io",
+            "discovery.k8s.io",
+            "admissionregistration.k8s.io",
+            "scheduling.k8s.io",
+            "node.k8s.io",
+            "certificates.k8s.io",
+            "flowcontrol.apiserver.k8s.io",
+            "resource.k8s.io",
+        ] {
+            assert!(
+                group_priority(builtin) > group_priority("acme.example.io"),
+                "{builtin} must outrank CRDs"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bare_names_and_short_names_agree_on_priority_and_tie_breaking() {
+        let mut cluster = Cluster::fake();
+        cluster.apply_discovery(Discovery::from_legacy(vec![
+            serde_json::json!({
+                "groupVersion": "acme.io/v1",
+                "resources": [{
+                    "name": "leases",
+                    "kind": "Lease",
+                    "namespaced": true,
+                    "verbs": ["list"],
+                    "shortNames": ["ls"]
+                }, {
+                    "name": "widgets",
+                    "kind": "Widget",
+                    "namespaced": true,
+                    "verbs": ["list"],
+                    "shortNames": ["wg"]
+                }]
+            }),
+            serde_json::json!({
+                "groupVersion": "coordination.k8s.io/v1",
+                "resources": [{
+                    "name": "leases",
+                    "kind": "Lease",
+                    "namespaced": true,
+                    "verbs": ["list"],
+                    "shortNames": ["ls"]
+                }]
+            }),
+            serde_json::json!({
+                "groupVersion": "zeta.io/v1",
+                "resources": [{
+                    "name": "widgets",
+                    "kind": "Widget",
+                    "namespaced": true,
+                    "verbs": ["list"],
+                    "shortNames": ["wg"]
+                }]
+            }),
+        ]));
+        // Built-in `coordination.k8s.io` beats alphabetically earlier CRD `acme.io`.
+        assert_eq!(
+            cluster.resolve("leases").unwrap().ar.group,
+            "coordination.k8s.io"
+        );
+        assert_eq!(
+            cluster.resolve("lease").unwrap().ar.group,
+            "coordination.k8s.io"
+        );
+        assert_eq!(
+            cluster.resolve("ls").unwrap().ar.group,
+            "coordination.k8s.io"
+        );
+        // Between equal-priority CRDs, bare plural, bare kind, and shortName all
+        // pick the same alphabetically first group (`acme.io`).
+        assert_eq!(cluster.resolve("widgets").unwrap().ar.group, "acme.io");
+        assert_eq!(cluster.resolve("widget").unwrap().ar.group, "acme.io");
+        assert_eq!(cluster.resolve("wg").unwrap().ar.group, "acme.io");
+    }
+
+    #[tokio::test]
+    async fn streaming_lists_capability_is_tracked_per_api_group() {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&requests);
+        let service = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+            let uri = req.uri().to_string();
+            seen.lock().unwrap().push(uri.clone());
+            async move {
+                let (code, body) = if uri.contains("/items")
+                    && uri.contains("sendInitialEvents=true")
+                {
+                    (
+                        400u16,
+                        r#"{"kind":"Status","apiVersion":"v1","status":"Failure","message":"sendInitialEvents is not supported","reason":"BadRequest","code":400}"#,
+                    )
+                } else if uri.contains("/items") && uri.contains("watch=true") {
+                    (200, "")
+                } else if uri.contains("/items") {
+                    (
+                        200,
+                        r#"{"apiVersion":"legacy.example.io/v1","kind":"ItemList","metadata":{"resourceVersion":"1"},"items":[]}"#,
+                    )
+                } else if uri.contains("/pods") && uri.contains("sendInitialEvents=true") {
+                    (
+                        200,
+                        "{\"type\":\"BOOKMARK\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"resourceVersion\":\"10\",\"annotations\":{\"k8s.io/initial-events-end\":\"true\"}}}}\n",
+                    )
+                } else {
+                    (200, "")
+                };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(code)
+                        .header("content-type", "application/json")
+                        .body(kube::client::Body::from(body.as_bytes().to_vec()))
+                        .unwrap(),
+                )
+            }
+        });
+        let mut cluster = Cluster::fake();
+        cluster.client = Client::new(service, "default");
+        let legacy_kind = Kind {
+            ar: ApiResource::from_gvk(&kube::core::GroupVersionKind::gvk(
+                "legacy.example.io",
+                "v1",
+                "Item",
+            )),
+            namespaced: true,
+            scalable: false,
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let task = cluster.spawn_watch(&legacy_kind, "default", None, None, 1, tx);
+        assert_eq!(receive_watch_result(rx).await, (0, true));
+        task.abort();
+        assert_eq!(
+            cluster.streaming_lists.get("legacy.example.io"),
+            STREAMING_UNSUPPORTED
+        );
+        assert_eq!(cluster.streaming_lists.get(""), STREAMING_UNKNOWN);
+
+        // Core pods still use streaming lists untouched by the legacy group.
+        let pods = cluster.resolve("pods").unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let task = cluster.spawn_watch(&pods, "default", None, None, 2, tx);
+        assert_eq!(receive_watch_result(rx).await, (0, true));
+        task.abort();
+        assert_eq!(cluster.streaming_lists.get(""), STREAMING_SUPPORTED);
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.contains("/pods") && r.contains("sendInitialEvents=true"))
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_lists_refreshes_objects_without_resource_version() {
+        let metric_list = |cpu: &str| {
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "PodList",
+                "metadata": {},
+                "items": [{
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": {"name": "a", "namespace": "default"},
+                    "usage": {"cpu": cpu}
+                }]
+            })
+            .to_string()
+        };
+        let (url, _requests) = mock_watch_server(vec![
+            ("403 Forbidden", FORBIDDEN.to_string()),
+            ("200 OK", metric_list("10m")),
+            ("200 OK", metric_list("99m")),
+        ])
+        .await;
+        let cluster = watch_cluster(&url);
+        let kind = cluster.resolve("pods").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let task = cluster.spawn_watch(&kind, "default", None, None, 1, tx);
+        let mut seen_cpus = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while seen_cpus.len() < 2 {
+                if let Some(Msg::Applied { obj, .. }) = rx.recv().await
+                    && let Some(cpu) = obj.data["usage"]["cpu"].as_str()
+                {
+                    seen_cpus.push(cpu.to_string());
+                }
+            }
+        })
+        .await
+        .expect("poll_lists must re-emit updates when resourceVersion is absent");
+        task.abort();
+        assert_eq!(seen_cpus, vec!["10m", "99m"]);
+    }
+
+    #[tokio::test]
+    async fn http_410_on_watch_start_resets_state_and_backs_off() {
+        let gone = r#"{"kind":"Status","apiVersion":"v1","status":"Failure","message":"too old resource version","reason":"Expired","code":410}"#.to_string();
+        let (url, requests) = mock_watch_server(vec![
+            ("200 OK", pod_list(1, &[("old", 1)])),
+            ("410 Gone", gone.clone()),
+            ("200 OK", pod_list(2, &[("mid", 2)])),
+            ("410 Gone", gone),
+            ("200 OK", pod_list(3, &[("fresh", 3)])),
+        ])
+        .await;
+        let cluster = watch_cluster(&url);
+        cluster.streaming_lists.mark_unsupported("");
+        let kind = cluster.resolve("pods").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let task = cluster.spawn_watch(&kind, "default", None, None, 1, tx);
+        let mut sync_times = Vec::new();
+        let mut last_name = String::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while sync_times.len() < 3 {
+                match rx.recv().await.unwrap() {
+                    Msg::Applied { obj, .. } => {
+                        last_name = obj.metadata.name.unwrap_or_default();
+                    }
+                    Msg::Synced { .. } => sync_times.push(Instant::now()),
+                    Msg::WatchError { error, .. } => panic!("410 must be benign, got {error}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("HTTP 410 watch start did not reset and re-list");
+        task.abort();
+        assert_eq!(last_name, "fresh");
+        // Backoff grows from 200ms after first 410 to >= 400ms after second 410.
+        assert!(sync_times[1].duration_since(sync_times[0]) >= Duration::from_millis(180));
+        assert!(sync_times[2].duration_since(sync_times[1]) >= Duration::from_millis(360));
+        let reqs = requests.lock().unwrap();
+        assert!(reqs.iter().filter(|r| !r.contains("watch=true")).count() >= 3);
+    }
+
+    #[tokio::test]
+    async fn watch_recovered_handles_split_bookmark_frames_and_rejects_oversized_non_json() {
+        // (a) A resumed BOOKMARK JSON line split across two HTTP frames must
+        // still parse and emit WatchRecovered.
+        let watch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let watch_calls_svc = Arc::clone(&watch_calls);
+        let mut cluster = Cluster::fake();
+        cluster.streaming_lists.mark_unsupported("");
+        cluster.client = Client::new(
+            tower::service_fn(move |req: http::Request<kube::client::Body>| {
+                let watch_calls = Arc::clone(&watch_calls_svc);
+                async move {
+                    let query = req.uri().query().unwrap_or("");
+                    let (status, chunks, keep_open): (u16, Vec<hyper::body::Bytes>, bool) =
+                        if !query.contains("watch=true") {
+                            (
+                                200,
+                                vec![hyper::body::Bytes::from(pod_list(1, &[("a", 1)]))],
+                                false,
+                            )
+                        } else if watch_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            (
+                                503,
+                                vec![hyper::body::Bytes::from_static(
+                                    br#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"ServiceUnavailable","message":"transient","code":503}"#,
+                                )],
+                                false,
+                            )
+                        } else {
+                            (
+                                200,
+                                vec![
+                                    hyper::body::Bytes::from_static(br#"{"type":"BOOK"#),
+                                    hyper::body::Bytes::from_static(
+                                        b"MARK\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"resourceVersion\":\"2\"}}}\n",
+                                    ),
+                                ],
+                                true,
+                            )
+                        };
+                    let frames = futures_util::stream::iter(
+                        chunks
+                            .into_iter()
+                            .map(|b| Ok::<_, std::io::Error>(hyper::body::Frame::data(b))),
+                    )
+                    .chain(futures_util::stream::poll_fn(move |_| {
+                        if keep_open {
+                            Poll::Pending
+                        } else {
+                            Poll::Ready(None)
+                        }
+                    }));
+                    Ok::<_, std::io::Error>(
+                        http::Response::builder()
+                            .status(status)
+                            .body(http_body_util::StreamBody::new(frames))
+                            .unwrap(),
+                    )
+                }
+            }),
+            "default",
+        );
+
+        let kind = cluster.resolve("pods").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let task = cluster.spawn_watch(&kind, "default", None, None, 1, tx);
+        let mut saw_error = false;
+        let mut saw_recovered = false;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !saw_recovered {
+                match rx.recv().await.unwrap() {
+                    Msg::WatchError { .. } => saw_error = true,
+                    Msg::WatchRecovered { .. } => saw_recovered = true,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("split-frame BOOKMARK did not emit WatchRecovered");
+        task.abort();
+        assert!(saw_error);
+        assert!(saw_recovered);
+
+        // (b) An unterminated >64 KiB non-JSON body containing `"ADDED"` must
+        // stop buffering and NOT signal recovery.
+        let failed = Arc::new(AtomicBool::new(true));
+        let recovered_flag = Arc::new(AtomicBool::new(false));
+        let recovered_notify = Arc::new(Notify::new());
+        let mut body = WatchStatusBody {
+            inner: kube::client::Body::empty(),
+            failed: Arc::clone(&failed),
+            recovered_flag: Arc::clone(&recovered_flag),
+            recovered_notify: Arc::clone(&recovered_notify),
+            line_buf: Vec::new(),
+            inspected: false,
+        };
+        let mut oversized = b"<html>proxy error mentioning \"ADDED\" ".to_vec();
+        oversized.resize(MAX_WATCH_INSPECT_BYTES + 1024, b'x');
+        body.inspect_chunk(&oversized[..32 * 1024]);
+        body.inspect_chunk(&oversized[32 * 1024..]);
+        assert!(body.inspected);
+        assert!(body.line_buf.is_empty());
+        assert!(
+            failed.load(Ordering::Acquire),
+            "oversized non-JSON body must not clear watch_failed"
+        );
+        assert!(
+            !recovered_flag.load(Ordering::Acquire),
+            "oversized non-JSON body must not emit WatchRecovered"
+        );
     }
 
     #[test]
@@ -3627,7 +4530,16 @@ clusters:
         // backoff) turns the mock's deliberate 503 into a ~4-minute stall;
         // retrying is not what these tests exercise.
         config.default_retry = false;
-        Cluster::from_config(config, "test".into(), None, None, false, false).await
+        Cluster::from_config(
+            config,
+            "test".into(),
+            None,
+            String::new(),
+            None,
+            false,
+            false,
+        )
+        .await
     }
 
     #[tokio::test]
@@ -3671,7 +4583,6 @@ clusters:
             let mut expected = vec!["/api", "/apis", "/version"];
             if !aggregated {
                 expected.extend([
-                    "/api",
                     "/apis",
                     "/api/v1",
                     "/apis/apps/v1",

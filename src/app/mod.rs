@@ -36,6 +36,7 @@ use crate::store::{
     row_key,
 };
 
+pub use actions::{AppliedConfig, ConfigApplyMode};
 pub(crate) use guardrails::ConfirmLevel;
 pub use pvcexplore::{Pane, PvcExplore, PvcIntent};
 pub(crate) use transfer::TransferProgress;
@@ -57,6 +58,12 @@ impl App {
                 .filter(|c| !c.is_control())
                 .collect()
         })
+    }
+
+    /// Drain a queued OSC 52 clipboard sequence so the main loop emits it
+    /// serially with terminal output rather than racing from a worker thread.
+    pub fn take_osc52(&mut self) -> Option<String> {
+        self.pending_osc52.take()
     }
 
     /// Mark the row ordering stale without touching the store — the shape of a
@@ -142,9 +149,10 @@ pub const CRONJOB_MENU_ITEMS: &[&str] = &["Trigger now", "Suspend", "Resume", "C
 /// controller clears after re-comparing against Git. "Sync now" patches
 /// the top-level `operation` field, which the ArgoCD application controller
 /// picks up — the same mechanism the `argocd app sync` API endpoint uses.
-/// "Sync with prune" sets `prune: true` on that operation, so resources no
-/// longer in Git are deleted, and asks for confirmation first. No `argocd`
-/// binary.
+/// Like that endpoint, an Application whose operation is still pending or
+/// running is refused. "Sync with prune" sets `prune: true` on that
+/// operation, so resources no longer in Git are deleted, and asks for
+/// confirmation first. No `argocd` binary.
 pub const ARGOCD_MENU_ITEMS: &[&str] = &[
     "Suspend",
     "Resume",
@@ -164,6 +172,12 @@ pub const ARGOCD_MENU_ITEMS: &[&str] = &[
 /// Applications on its own schedule, and syncing those individually is an
 /// Application-level action.
 pub const ARGOCD_APPSET_MENU_ITEMS: &[&str] = &["Suspend", "Resume", "Cancel"];
+
+/// Items in the ArgoCD selective-sync menu (`s` in `:argocd`), targeting
+/// specific managed resources in the current Application via
+/// `operation.sync.resources`.
+pub const ARGOCD_SELECTIVE_MENU_ITEMS: &[&str] =
+    &["Sync selected", "Sync selected with prune", "Cancel"];
 
 /// Items in the pod file-transfer menu (`t` on a pod), in display order. Both
 /// directions shell out to `kubectl cp` (which needs `tar` in the container),
@@ -249,6 +263,55 @@ pub enum Mode {
     PortForwardPicker,
     /// Input values for a plugin command started without arguments.
     PluginForm,
+}
+
+impl Mode {
+    /// Whether this mode is a transient overlay stacked on top of a host view,
+    /// so entering it keeps the underlying view's session state alive (e.g.
+    /// active PVC Explorer helper pod, open document source, RBAC request,
+    /// running plugin, or skin preview).
+    pub const fn is_overlay(self) -> bool {
+        match self {
+            Self::Command
+            | Self::Help
+            | Self::Filter
+            | Self::DocFilter
+            | Self::LogFilter
+            | Self::Confirm
+            | Self::Prompt
+            | Self::PluginForm
+            | Self::SortPicker
+            | Self::CopyPicker => true,
+            Self::Table
+            | Self::Detail
+            | Self::Logs
+            | Self::Diff
+            | Self::Events
+            | Self::Namespaces
+            | Self::Contexts
+            | Self::Containers
+            | Self::SetImage
+            | Self::Drain
+            | Self::Pulse
+            | Self::Xray
+            | Self::Rbac
+            | Self::Explain
+            | Self::Timeline
+            | Self::Gitops
+            | Self::Argocd
+            | Self::Adjacent
+            | Self::FluxMenu
+            | Self::TransferMenu
+            | Self::PortForwards
+            | Self::Skins
+            | Self::Snapshots
+            | Self::Fleet
+            | Self::Find
+            | Self::PvcExplore
+            | Self::Dir
+            | Self::PortForwardPicker => false,
+        }
+    }
 }
 
 /// A request for the run loop to suspend the TUI and run an interactive
@@ -403,7 +466,18 @@ enum ConfirmAction {
         patch: Value,
     },
     /// Shell into a pod, once a guardrail confirmation is satisfied.
-    Exec { ns: String, name: String },
+    Exec {
+        ns: String,
+        name: String,
+        container: Option<String>,
+    },
+    /// Attach to a pod container (`kubectl attach`), once a guardrail
+    /// confirmation is satisfied.
+    Attach {
+        ns: String,
+        name: String,
+        container: Option<String>,
+    },
     /// Copy a file between a pod and the local filesystem (`kubectl cp`),
     /// once its confirmation is satisfied. An upload is confirmed because a
     /// guardrail asked; a download because it would overwrite a local file.
@@ -448,7 +522,12 @@ enum ConfirmAction {
     },
     /// Sync one or more ArgoCD Applications with pruning, which deletes
     /// resources no longer in Git.
-    ArgocdSyncPrune { targets: Vec<(String, String)> },
+    ArgocdSyncPrune {
+        kind: Kind,
+        targets: Vec<(String, String)>,
+        from_argocd: bool,
+        resources: Vec<crate::argocd::ResourceRef>,
+    },
     /// Uninstall one or more Helm releases (`helm uninstall`), `(name, ns)`
     /// per release — bulk when marked, like [`ConfirmAction::Delete`].
     HelmUninstall { targets: Vec<(String, String)> },
@@ -504,7 +583,19 @@ enum ConfirmAction {
         name: String,
         mode: PluginMode,
         timeout: u64,
+        mutating: bool,
     },
+}
+
+impl ConfirmAction {
+    fn is_mutating(&self) -> bool {
+        match self {
+            ConfirmAction::Authenticate { .. } => false,
+            ConfirmAction::Transfer { upload, .. } => *upload,
+            ConfirmAction::Plugin { mutating, .. } => *mutating,
+            _ => true,
+        }
+    }
 }
 
 /// The workspace being cycled: its views and where in them we are.
@@ -624,6 +715,23 @@ enum PromptKind {
     RenameContext {
         old: String,
     },
+}
+
+impl PromptKind {
+    fn is_context_scoped(&self) -> bool {
+        !matches!(self, PromptKind::RenameContext { .. })
+    }
+
+    fn is_mutating(&self) -> bool {
+        matches!(
+            self,
+            PromptKind::Scale { .. }
+                | PromptKind::SetImage { .. }
+                | PromptKind::ChartVersion { .. }
+                | PromptKind::Debug { .. }
+                | PromptKind::Transfer { upload: true, .. }
+        )
+    }
 }
 
 /// What the last draw of a findings view (explain, GitOps, Argo CD) measured,
@@ -829,6 +937,7 @@ enum PaletteAction {
     Helm,
     Workloads,
     NsResources,
+    ApiResources,
     Notify,
     Reload,
     Layout,
@@ -884,6 +993,10 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         action: PaletteAction::NsResources,
         names: ns_resources::NAMES,
+    },
+    PaletteCommand {
+        action: PaletteAction::ApiResources,
+        names: api_resources::NAMES,
     },
     PaletteCommand {
         action: PaletteAction::Pulse,
@@ -1424,6 +1537,8 @@ pub struct LogsView {
     pub timestamps: bool,
     pub json: logs::JsonView,
     json_budget: usize,
+    raw_bytes: usize,
+    byte_cap: usize,
     record_time: logs::RecordTime,
     pub stopped: bool,
     /// Fullscreen (`F`, k9s): the pane takes the whole frame with no header,
@@ -1474,6 +1589,8 @@ impl Default for LogsView {
             timestamps: false,
             json: logs::JsonView::Raw,
             json_budget: logs::JSON_CACHE_LIMIT,
+            raw_bytes: 0,
+            byte_cap: logs::MAX_LOG_BUFFER_BYTES,
             record_time: logs::RecordTime::default(),
             stopped: false,
             fullscreen: false,
@@ -1530,8 +1647,10 @@ impl LogsView {
         self.view.clear_lines();
         self.line_meta.clear();
         self.json_budget = logs::JSON_CACHE_LIMIT;
+        self.raw_bytes = 0;
         self.markers.clear();
         self.line_offset = 0;
+        self.viewport_rows = 0;
         self.reset_index();
     }
 
@@ -1539,6 +1658,7 @@ impl LogsView {
         if count == 0 {
             return;
         }
+        let count = count.min(self.view.lines.len());
         self.line_offset += count;
         self.clamp_selection();
         let removed_markers = self.markers.partition_point(|&pos| pos < self.line_offset);
@@ -1554,6 +1674,8 @@ impl LogsView {
                 .sum();
             self.view.scroll = self.view.scroll.saturating_sub(rows + removed_markers);
         }
+        let drained_bytes: usize = self.view.lines.iter().take(count).map(String::len).sum();
+        self.raw_bytes = self.raw_bytes.saturating_sub(drained_bytes);
         self.markers.drain(..removed_markers);
         for meta in self.line_meta.drain(..count.min(self.line_meta.len())) {
             self.json_budget = (self.json_budget + meta.json_charge).min(logs::JSON_CACHE_LIMIT);
@@ -1575,11 +1697,30 @@ impl LogsView {
         self.reset_index();
     }
 
+    fn is_warning_or_error_line(
+        json: logs::JsonView,
+        line: &str,
+        meta: Option<&logs::LogLineMeta>,
+    ) -> bool {
+        let sev = if json == logs::JsonView::Record
+            && let Some(meta) = meta
+            && let Some(sev) = meta.record_level_severity()
+        {
+            sev
+        } else {
+            crate::logfilter::severity(line)
+        };
+        matches!(
+            sev,
+            crate::logfilter::Severity::Warning | crate::logfilter::Severity::Error
+        )
+    }
+
     /// Whether the line passes both active filters.
     fn matches(&self, line: &str, meta: Option<&logs::LogLineMeta>) -> bool {
         self.matcher
             .matches_shown(line, meta.and_then(|meta| meta.display(self.json)))
-            && (!self.warnings_only || crate::logfilter::is_warning_or_error(line))
+            && (!self.warnings_only || Self::is_warning_or_error_line(self.json, line, meta))
     }
 
     /// The index as it stands. Call [`Self::refresh_index`] first — this does
@@ -1633,18 +1774,16 @@ impl LogsView {
             let Some(line) = view.lines.get(i) else {
                 break;
             };
-            let shown = line_meta.get(i).and_then(|m| m.display(*json));
+            let meta = line_meta.get(i);
+            let shown = meta.and_then(|m| m.display(*json));
             if !matcher.matches_shown(line, shown)
-                || (*warnings_only && !crate::logfilter::is_warning_or_error(line))
+                || (*warnings_only && !Self::is_warning_or_error_line(*json, line, meta))
             {
                 continue;
             }
             index.lines.push(index.shown.len() as u32);
             index.shown.push(Some(i as u32));
-            let display = line_meta
-                .get(i)
-                .and_then(|m| m.display(*json))
-                .unwrap_or(line);
+            let display = shown.unwrap_or(line);
             index.total_rows += logs::display_height(display, wrap_width);
             index.ends.push(index.total_rows as u32);
         }
@@ -1688,7 +1827,10 @@ impl SortKey {
     fn cmp_to(&self, other: &Self) -> std::cmp::Ordering {
         use std::cmp::Ordering;
         match (self, other) {
-            (SortKey::Num(a), SortKey::Num(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
+            (SortKey::Num(a), SortKey::Num(b)) => {
+                let norm = |x: f64| if x == 0.0 { 0.0 } else { x };
+                norm(*a).total_cmp(&norm(*b))
+            }
             (SortKey::Text(a), SortKey::Text(b)) => natural_cmp(a, b),
             // Mixed kinds shouldn't occur within one column; keep it stable.
             (SortKey::Num(_), SortKey::Text(_)) => Ordering::Less,
@@ -1896,9 +2038,12 @@ struct RowsCache {
     filter_second: i64,
     time_sensitive: bool,
     dirty: bool,
+    rows_rev: u64,
     keys: Vec<RowKey>,
     cells: crate::store::FastMap<RowKey, CellCacheEntry>,
     column_widths: Option<TableWidthCache>,
+    /// Keys updated since the last width measurement (`None` = unknown/bulk).
+    dirty_width_keys: Option<Vec<String>>,
     /// Computed primary sort keys, valid per (sort header, resourceVersion) —
     /// a rebuild touches every object, but only changed rows re-extract.
     sort_keys: crate::store::FastMap<RowKey, SortKeyEntry>,
@@ -1910,6 +2055,12 @@ struct RowsCache {
 
 struct TableWidthCache {
     headers: Rc<[String]>,
+    filter: String,
+    faults_only: bool,
+    rows_rev: u64,
+    offset: usize,
+    visible_rows: usize,
+    full_scan: bool,
     needed: Vec<u16>,
 }
 
@@ -2007,6 +2158,10 @@ struct ViewKey {
 #[derive(Clone, PartialEq, Eq)]
 struct ViewEntry {
     kind_plural: String,
+    kind_group: String,
+    kind_version: String,
+    kind_name: String,
+    synthetic_api_resources: bool,
     namespace: String,
     filter: String,
     layout: Option<String>,
@@ -2080,6 +2235,15 @@ enum SortOrigin {
     Cleared,
 }
 
+/// One node debugger pod launched by sofka during this session, tracked by its
+/// unique `-c` container name so `:debug-clean` only deletes sofka's own pods.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchedNodeDebugger {
+    pub namespace: String,
+    pub node: String,
+    pub container: String,
+}
+
 pub struct App {
     pub cluster: Cluster,
     pub store: Store,
@@ -2123,8 +2287,8 @@ pub struct App {
     /// The renewal in flight is for an expiring certificate, which a
     /// recovered watch does not make unnecessary.
     credential_attempt_for_expiry: bool,
-    /// No renewal attempt before this time.
-    credential_retry_at: Option<k8s_openapi::jiff::Timestamp>,
+    /// No renewal attempt before this monotonic instant.
+    credential_retry_at: Option<std::time::Instant>,
     /// Why the last renewal failed. Watch failures show it instead of the
     /// transport error, which never names the expired certificate.
     credential_error: Option<String>,
@@ -2202,6 +2366,9 @@ pub struct App {
     /// Bumped on every view-spec rebuild, so caches derived from the spec can
     /// tell that it moved.
     spec_rev: u64,
+    /// Namespace in effect during the last view-spec rebuild, so namespace
+    /// switches (including `0` all-namespaces) reset configured view sorts.
+    spec_namespace: String,
     /// Server-side selectors (`-l`/`-f` filter terms) the running watch was
     /// started with. Compared against the parsed filter to know when a
     /// restart is needed and to mark the filter as server-side in the UI.
@@ -2347,9 +2514,10 @@ pub struct App {
     /// Ephemeral-debug-container defaults (`[debug]`) for `:debug`, re-applied
     /// on context switch and `:reload`.
     pub debug: crate::config::DebugConfig,
-    /// Node debugger pods launched this session, as `(namespace, node)`, so
-    /// `:debug-clean` can find and delete them. Cleared on context switch.
-    pub launched_node_debuggers: Vec<(String, String)>,
+    /// Node debugger pods launched this session, with their unique container
+    /// name so `:debug-clean` only deletes pods sofka created. Cleared on
+    /// context switch.
+    pub launched_node_debuggers: Vec<LaunchedNodeDebugger>,
     /// Diagnostic-bundle (`:bundle`) options, re-applied on context switch and
     /// `:reload`.
     pub bundle_cfg: crate::config::BundleConfig,
@@ -2484,6 +2652,15 @@ pub struct App {
     pub(super) pf_picker_target: Option<(String, String)>,
     pub(super) action_menu_targets: Vec<(String, String)>,
     pub(super) action_menu_objects: Vec<DynamicObject>,
+    /// Explicit kind for the open `t` action menu (`None` falls back to
+    /// `self.kind`), so `:argocd` can target a child Application even when the
+    /// underlying table holds an ApplicationSet or workload.
+    pub(super) action_menu_kind: Option<Kind>,
+    /// Mode to return to when the `t` action menu closes or runs an action.
+    pub(super) action_menu_return: Mode,
+    /// Managed resources targeted when the open action menu is an Argo CD
+    /// selective sync (`s` in `:argocd`). Empty for regular `t` menus.
+    pub(super) action_menu_selective: Vec<crate::argocd::ResourceRef>,
     /// Saved `[[forwards]]` from config: shown in `:pf` even while stopped,
     /// startable with one keystroke, autostarted on connect when configured.
     pub forwards_cfg: Vec<crate::config::Forward>,
@@ -2596,6 +2773,9 @@ pub struct App {
     pub gitops_state: ListState,
     pub gitops_title: String,
     pub gitops_source: Option<DynamicObject>,
+    /// Kind of `gitops_source` when `:gitops` opened, so `r` refreshes the
+    /// right resource even from `:workloads`.
+    gitops_source_kind: Option<Kind>,
     /// Latest GitOps request, independent of the table watch generation.
     gitops_request: u64,
     gitops_claim: Option<StatusClaim>,
@@ -2605,6 +2785,13 @@ pub struct App {
     pub argocd_state: ListState,
     pub argocd_title: String,
     pub argocd_source: Option<DynamicObject>,
+    /// Kind of `argocd_source` when `:argocd` opened, so `r`, follow ticks,
+    /// and jumps work accurately from `:workloads`.
+    argocd_source_kind: Option<Kind>,
+    /// The resolved Application or ApplicationSet displayed by `:argocd`, so
+    /// row-0 `t` and `s` selective sync work even when `:argocd` was opened
+    /// from a managed object.
+    pub argocd_subject: Option<crate::argocd::ArgocdSubject>,
     /// Where the inspected Application deploys, so the view can say where a
     /// managed resource lives when it is not in this cluster.
     pub argocd_destination: crate::argocd::Destination,
@@ -2614,6 +2801,9 @@ pub struct App {
     /// The inspected Application's managed resources, kept for their API
     /// groups.
     pub argocd_resources: Vec<crate::argocd::ManagedResource>,
+    /// Managed resources marked with `space` inside `:argocd`, separate from
+    /// table marks so actions in `:argocd` never clear table selection.
+    pub argocd_marked: HashSet<crate::argocd::ResourceRef>,
     /// Managed-resource rows whose `ownerReferences` descendants are shown
     /// inline, keyed by position in `status.resources[]` and carrying the
     /// request that may fill them, so a superseded expansion is dropped.
@@ -2633,6 +2823,9 @@ pub struct App {
     /// of a running sync instead of searching on every one.
     /// `None` until a search has run for the state on screen.
     argocd_causes: Option<Vec<crate::explain::Finding>>,
+    /// Claims for Argo CD actions started from the `:argocd` view, so a quiet
+    /// refresh runs once the patch succeeds.
+    argocd_refresh_claims: HashSet<StatusClaim>,
     /// Session-local per-object state-change history, fed by the table watch.
     pub timeline: crate::timeline::Timeline,
     /// Table geometry from the last frame, for mouse hit-testing. A RefCell
@@ -2643,6 +2836,11 @@ pub struct App {
     /// a notify must survive `bump_generation` (view switches) and fire from
     /// anywhere until toggled off or the context changes.
     pub(super) notify_tasks: HashMap<String, tokio::task::JoinHandle<()>>,
+    /// Bounds concurrent notifier subprocesses spawned by [`Self::run_notify_command`].
+    pub(super) notify_permits: Arc<tokio::sync::Semaphore>,
+    /// PVC-explore helper pods created this session, tracked immediately on
+    /// creation with their originating `Client` and active transfer ref-counts.
+    pvc_helpers: pvcexplore::PvcHelperRegistry,
     /// The `:notify <text>` note per active watch, same keys as
     /// [`Self::notify_tasks`]. Prepended to that watch's messages.
     pub(super) notify_notes: HashMap<String, String>,
@@ -2660,6 +2858,10 @@ pub struct App {
     /// The latest miss-triggered API discovery. Results of earlier runs are
     /// dropped, so each retry is answered by its own discovery.
     pub(super) rediscovery_request: u64,
+    /// Separate counter for `:api-resources` background refreshes so opening
+    /// or refreshing `:api-resources` does not cancel an in-flight miss
+    /// rediscovery (or vice versa).
+    pub(super) api_resources_request: u64,
     /// Notifications waiting for the main loop to deliver (bell, desktop
     /// escape sequence, notifier subprocess). Drained once per frame and
     /// joined, so a burst arriving in one batch is one delivery — sinks
@@ -2677,9 +2879,11 @@ pub struct App {
     pub popup_viewport: usize,
     pub confirm_label: String,
     confirm_action: Option<ConfirmAction>,
+    confirm_epoch: u64,
     pub prompt_label: String,
     pub prompt_input: String,
     prompt_kind: Option<PromptKind>,
+    prompt_epoch: u64,
     pub(crate) plugin_form: Option<plugins::PluginForm>,
 
     /// Independent lifecycle for log streams so opening logs doesn't tear down
@@ -2729,6 +2933,8 @@ pub struct App {
     /// Log UI links `L` built, in place of opening a browser.
     #[cfg(test)]
     pub(super) opened_links: Vec<String>,
+    /// Queued OSC 52 clipboard escape sequence to emit from the main terminal loop.
+    pub(super) pending_osc52: Option<String>,
     /// Prometheus/VictoriaMetrics backend for right-sizing (`:rightsize`),
     /// resolved to the API-server proxy on first use when autodiscovered.
     pub metrics_provider: Option<crate::providers::MetricsProvider>,
@@ -2837,6 +3043,7 @@ impl App {
             header_cache: RefCell::new(None),
             picker_memos: RefCell::new(PickerMemos::default()),
             spec_rev: 0,
+            spec_namespace: String::new(),
             applied_filter_labels: None,
             applied_filter_fields: None,
             pending_resource_query: None,
@@ -2974,6 +3181,9 @@ impl App {
             pf_picker_target: None,
             action_menu_targets: Vec::new(),
             action_menu_objects: Vec::new(),
+            action_menu_kind: None,
+            action_menu_return: Mode::Table,
+            action_menu_selective: Vec::new(),
             notify_cfg: crate::config::NotifyConfig::default(),
             keymap: Keymap::default(),
             pf_state: ListState::default(),
@@ -3034,16 +3244,20 @@ impl App {
             gitops_state: ListState::default(),
             gitops_title: String::new(),
             gitops_source: None,
+            gitops_source_kind: None,
             gitops_request: 0,
             gitops_claim: None,
             argocd_items: Vec::new(),
             argocd_state: ListState::default(),
             argocd_title: String::new(),
             argocd_source: None,
+            argocd_source_kind: None,
+            argocd_subject: None,
             argocd_destination: crate::argocd::Destination::Current,
             argocd_request: 0,
             argocd_claim: None,
             argocd_resources: Vec::new(),
+            argocd_marked: HashSet::new(),
             argocd_expanded: HashMap::new(),
             argocd_children_request: 0,
             argocd_children_claims: Vec::new(),
@@ -3052,15 +3266,19 @@ impl App {
             argocd_following: false,
             argocd_gathered_at: None,
             argocd_causes: None,
+            argocd_refresh_claims: HashSet::new(),
             timeline: crate::timeline::Timeline::default(),
             table_hit: RefCell::new(None),
             notify_tasks: HashMap::new(),
+            notify_permits: Arc::new(tokio::sync::Semaphore::new(notify::NOTIFY_MAX_CONCURRENT)),
+            pvc_helpers: Arc::new(std::sync::Mutex::new(Default::default())),
             notify_notes: HashMap::new(),
             notify_epoch: 0,
             context_epoch: 0,
             last_rediscovery: None,
             pending_rediscovery: None,
             rediscovery_request: 0,
+            api_resources_request: 0,
             pending_notify: Vec::new(),
             prev_revisions: PrevRevisions::default(),
             timeline_target: None,
@@ -3071,9 +3289,11 @@ impl App {
             confirm_label: String::new(),
             drain: drain::DrainState::default(),
             confirm_action: None,
+            confirm_epoch: 0,
             prompt_label: String::new(),
             prompt_input: String::new(),
             prompt_kind: None,
+            prompt_epoch: 0,
             plugin_form: None,
             log_gen: 0,
             log_flag: Arc::new(AtomicU64::new(0)),
@@ -3098,9 +3318,11 @@ impl App {
                 filter_second: 0,
                 time_sensitive: false,
                 dirty: true,
+                rows_rev: 0,
                 keys: Vec::new(),
                 cells: crate::store::FastMap::default(),
                 column_widths: None,
+                dirty_width_keys: None,
                 sort_keys: crate::store::FastMap::default(),
                 helm_latest: None,
             }),
@@ -3109,6 +3331,7 @@ impl App {
             log_provider_configured: false,
             #[cfg(test)]
             opened_links: Vec::new(),
+            pending_osc52: None,
             metrics_provider: None,
             user_views: HashMap::new(),
             layouts: HashMap::new(),
@@ -3128,6 +3351,263 @@ impl App {
             helm_runner: std::sync::Arc::new(|argv| Box::pin(actions::run_helm(argv))),
             spec: crate::columns::build_spec("", "", None, None, false),
             pinned_columns: None,
+        }
+    }
+
+    fn arm_confirm(&mut self, action: ConfirmAction) {
+        if let Some(ConfirmAction::PvcShell { .. }) = self.confirm_action.replace(action) {
+            self.pvc_shell_cancelled();
+        }
+        self.confirm_note.clear();
+        self.confirm_epoch = self.context_epoch;
+    }
+
+    fn arm_prompt(&mut self, kind: PromptKind) {
+        if let Some(PromptKind::GuardConfirm { action, .. }) = self.prompt_kind.replace(kind)
+            && matches!(*action, ConfirmAction::PvcShell { .. })
+        {
+            self.pvc_shell_cancelled();
+        }
+        self.prompt_epoch = self.context_epoch;
+    }
+
+    /// Tear down `Mode::Confirm` state, releasing any side-effects held by a
+    /// pending `ConfirmAction` and clearing all confirm fields.
+    ///
+    /// Pass `reset_return = false` only when `Mode::Prompt` currently owns
+    /// `confirm_return` (e.g. a guardrail prompt).
+    fn clear_confirm_state(&mut self, reset_return: bool) -> Option<ConfirmAction> {
+        let cancelled = self.confirm_action.take();
+        if matches!(cancelled, Some(ConfirmAction::PvcShell { .. })) {
+            self.pvc_shell_cancelled();
+        }
+        self.confirm_label.clear();
+        self.confirm_note.clear();
+        self.confirm_epoch = self.context_epoch;
+        if reset_return {
+            self.confirm_return = Mode::Table;
+        }
+        cancelled
+    }
+
+    /// Tear down `Mode::Prompt` state, releasing any side-effects held by a
+    /// pending `PromptKind` and clearing all prompt fields.
+    fn clear_prompt_state(&mut self, reset_return: bool) -> Option<PromptKind> {
+        let cancelled = self.prompt_kind.take();
+        if matches!(
+            cancelled,
+            Some(PromptKind::GuardConfirm { ref action, .. })
+                if matches!(**action, ConfirmAction::PvcShell { .. })
+        ) {
+            self.pvc_shell_cancelled();
+        }
+        self.prompt_label.clear();
+        self.prompt_input.clear();
+        self.prompt_epoch = self.context_epoch;
+        if reset_return {
+            self.confirm_return = Mode::Table;
+        }
+        cancelled
+    }
+
+    /// Step down one layer of a stacked transient overlay (`Command` / `Help` /
+    /// `DocFilter`), returning `None` once the bottom of those overlays is
+    /// reached.
+    fn overlay_parent(&self, mode: Mode) -> Option<Mode> {
+        match mode {
+            Mode::Command => Some(self.palette_return),
+            Mode::Help => Some(self.help_return),
+            Mode::DocFilter => Some(self.doc_filter_return),
+            _ => None,
+        }
+    }
+
+    /// Whether `target` is either the current mode or sits underneath stacked
+    /// transient overlays (`Command`, `Help`, `DocFilter`) that return to it.
+    fn mode_or_under_overlay(&self, target: Mode) -> bool {
+        let mut mode = self.mode;
+        for _ in 0..5 {
+            if mode == target {
+                return true;
+            }
+            let Some(parent) = self.overlay_parent(mode) else {
+                break;
+            };
+            if parent == mode {
+                break;
+            }
+            mode = parent;
+        }
+        false
+    }
+
+    /// Where an open `Mode::Prompt` returns to when dismissed or accepted.
+    fn prompt_return(&self, include_pf_picker: bool) -> Mode {
+        if include_pf_picker
+            && matches!(
+                self.prompt_kind,
+                Some(PromptKind::PortForwardRemote { .. } | PromptKind::PortForwardLocal { .. })
+            )
+        {
+            Mode::PortForwardPicker
+        } else if self.prompt_over_logs() {
+            Mode::Logs
+        } else if self.prompt_over_contexts() {
+            Mode::Contexts
+        } else if self.prompt_over_pvc() {
+            Mode::PvcExplore
+        } else if self.over_dir_browser() {
+            Mode::Dir
+        } else if self.over_argocd_view() {
+            Mode::Argocd
+        } else if self.drain_confirmation() {
+            Mode::Drain
+        } else if self.prompt_over_document() {
+            Mode::Detail
+        } else {
+            Mode::Table
+        }
+    }
+
+    /// The host view underneath any active overlay(s). Used before a key event
+    /// and during overlay teardown so returning from an overlay to its host
+    /// does not look like leaving that view, while navigating away to another
+    /// host cleanly runs teardown for the view left behind.
+    fn overlay_host_mode(&self) -> Mode {
+        let mut mode = self.mode;
+        for _ in 0..6 {
+            let next = match mode {
+                Mode::Command => self.palette_return,
+                Mode::Help => self.help_return,
+                Mode::DocFilter => self.doc_filter_return,
+                Mode::LogFilter => Mode::Logs,
+                Mode::Confirm | Mode::PluginForm => self.overlay_return(),
+                Mode::Prompt => self.prompt_return(true),
+                Mode::Filter | Mode::SortPicker | Mode::CopyPicker => Mode::Table,
+                other => return other,
+            };
+            if next == mode {
+                return mode;
+            }
+            mode = next;
+        }
+        mode
+    }
+
+    /// Enforce overlay lifecycle invariants after any key or async message
+    /// transition so `input.rs` and `lifecycle.rs` share a single source of
+    /// truth and cannot diverge.
+    fn reconcile_overlays(&mut self) {
+        if self.should_quit || self.mode != Mode::Adjacent {
+            self.cancel_children();
+        }
+        // Anything that navigated out of the PVC browser — a palette jump, a
+        // bookmark, a workspace, an async view taking the screen — would
+        // otherwise leave it holding a helper pod and two stale panes.
+        // Transient overlays rooted at the browser (help, help search, palette,
+        // transfer confirm/guardrail prompt) keep it alive.
+        if self.pvc.active
+            && self.mode != Mode::PvcExplore
+            && (!self.mode.is_overlay() || self.overlay_host_mode() != Mode::PvcExplore)
+        {
+            self.leave_pvc_explore();
+        }
+        // A palette command that leaves the skin picker abandons its preview;
+        // a palette or help visit that returns to the picker keeps it.
+        if self.skin_preview_origin.is_some()
+            && self.mode != Mode::Skins
+            && (!self.mode.is_overlay() || self.overlay_host_mode() != Mode::Skins)
+        {
+            self.cancel_skin_preview();
+        }
+        // An apply preview lives only while its diff is on screen, or under
+        // overlays that eventually return to it (help over the diff, then a
+        // search over help).
+        if self.dir.preview.is_some() && !self.mode_or_under_overlay(Mode::Diff) {
+            self.dir.preview = None;
+        }
+        // Tear down orphaned Confirm / Prompt state once the dialog is neither
+        // active nor sitting underneath a stacked transient overlay (`:`, `?`,
+        // `/`). Only reset `confirm_return` when neither dialog owns it.
+        let confirm_active = self.mode_or_under_overlay(Mode::Confirm);
+        let prompt_active = self.mode_or_under_overlay(Mode::Prompt);
+        if !confirm_active
+            && (self.confirm_action.is_some()
+                || !self.confirm_label.is_empty()
+                || !self.confirm_note.is_empty()
+                || (!prompt_active && self.confirm_return != Mode::Table))
+        {
+            self.clear_confirm_state(!prompt_active);
+        }
+        if !prompt_active
+            && (self.prompt_kind.is_some()
+                || !self.prompt_label.is_empty()
+                || !self.prompt_input.is_empty())
+        {
+            self.clear_prompt_state(!confirm_active);
+        }
+        // A PVC shell waiting on a dialog can also be walked away from; if no
+        // dialog or pending suspend still holds it, release the helper pod.
+        let awaiting = confirm_active || prompt_active || self.pending.is_some();
+        if self.pvc.shell_pending && !self.pvc.active && !awaiting {
+            self.after_suspend();
+        }
+    }
+
+    /// Discard modal mutation state that belongs to the previous context so an
+    /// open dialog, prompt, or menu cannot execute against a different cluster
+    /// or bypass the new context's read-only / guardrail settings.
+    fn cancel_pending_modals(&mut self) {
+        self.clear_confirm_state(true);
+        self.clear_prompt_state(true);
+
+        let had_dir_preview = self.dir.preview.take().is_some();
+
+        self.action_menu_targets.clear();
+        self.action_menu_objects.clear();
+        self.action_menu_kind = None;
+        self.action_menu_selective.clear();
+        self.action_menu_return = Mode::Table;
+
+        self.transfer_target = None;
+        self.image_target = None;
+        self.image_values.clear();
+        self.container_pod = None;
+        self.container_list.clear();
+        self.pf_picker_target = None;
+        self.pf_picker_items.clear();
+        self.plugin_form = None;
+
+        if let Some(cancel) = self.drain.cancel.take() {
+            let _ = cancel.send(());
+        }
+        if !self.drain.targets.is_empty() || self.drain.started() || self.mode == Mode::Drain {
+            self.drain = drain::DrainState::default();
+        }
+
+        let is_modal = |mode: Mode| {
+            matches!(
+                mode,
+                Mode::Confirm
+                    | Mode::Prompt
+                    | Mode::FluxMenu
+                    | Mode::TransferMenu
+                    | Mode::Drain
+                    | Mode::SetImage
+                    | Mode::Containers
+                    | Mode::Dir
+                    | Mode::PortForwardPicker
+                    | Mode::PluginForm
+            )
+        };
+        if is_modal(self.mode) || (had_dir_preview && self.mode == Mode::Diff) {
+            self.mode = Mode::Table;
+        }
+        if is_modal(self.palette_return) {
+            self.palette_return = Mode::Table;
+        }
+        if is_modal(self.help_return) {
+            self.help_return = Mode::Table;
         }
     }
 
@@ -3153,13 +3633,59 @@ impl App {
     pub(super) fn overlay_return(&self) -> Mode {
         if self.confirm_return == Mode::PvcExplore && self.pvc.active {
             Mode::PvcExplore
+        } else if self.confirm_return == Mode::Contexts {
+            Mode::Contexts
         } else if self.over_dir_browser() {
             Mode::Dir
+        } else if self.over_argocd_view() {
+            Mode::Argocd
+        } else if self.drain_confirmation() {
+            Mode::Drain
         } else if self.confirm_over_document() {
             Mode::Detail
         } else {
             Mode::Table
         }
+    }
+
+    /// Whether the open dialog belongs to the Argo CD view, so the renderer
+    /// keeps the findings underneath it and closing returns there.
+    pub fn over_argocd_view(&self) -> bool {
+        let argocd_prune =
+            |action: &ConfirmAction| matches!(action, ConfirmAction::ArgocdSyncPrune { .. });
+        self.confirm_return == Mode::Argocd
+            && self.argocd_source.is_some()
+            && (self.confirm_action.as_ref().is_some_and(argocd_prune)
+                || matches!(
+                    &self.prompt_kind,
+                    Some(PromptKind::GuardConfirm { action, .. }) if argocd_prune(action)
+                ))
+    }
+
+    /// Whether the `t` action menu was opened from the Argo CD view.
+    pub fn action_menu_over_argocd(&self) -> bool {
+        self.action_menu_return == Mode::Argocd && self.argocd_source.is_some()
+    }
+
+    /// Whether `:argocd` is currently on screen, or sits underneath overlays
+    /// (action menu, confirmation, help, palette) that return to it.
+    pub(super) fn argocd_view_active(&self) -> bool {
+        if self.argocd_source.is_none() {
+            return false;
+        }
+        let mut mode = self.mode;
+        for _ in 0..5 {
+            mode = match mode {
+                Mode::Argocd => return true,
+                Mode::FluxMenu if self.action_menu_over_argocd() => Mode::Argocd,
+                Mode::Confirm | Mode::Prompt if self.over_argocd_view() => Mode::Argocd,
+                other => match self.overlay_parent(other) {
+                    Some(parent) if parent != other => parent,
+                    _ => break,
+                },
+            };
+        }
+        false
     }
 
     /// Whether the open dialog belongs to the manifest browser, so the
@@ -3237,6 +3763,7 @@ mod metrics_history;
 mod mouse;
 mod namespace_patterns;
 pub use namespace_patterns::NamespacePatternAction;
+pub mod api_resources;
 mod config_edit;
 mod navigation;
 mod notify;

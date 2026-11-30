@@ -376,7 +376,7 @@ async fn expect_watch_error(app: &mut App, rx: &mut Receiver<Msg>) {
 async fn a_forbidden_watch_polls_the_view_and_says_so() {
     let (url, seen) = mock_pods_api().await;
     let (mut app, mut rx) = test_app();
-    app.cluster.client = mock_cluster(&url).client;
+    app.cluster.client = mock_cluster(&url).await.client;
     type_resource_query(&mut app, "pods");
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut listed_a = false;

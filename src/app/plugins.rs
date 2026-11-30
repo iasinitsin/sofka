@@ -189,10 +189,17 @@ impl App {
     /// Resolve placeholders, then run the plugin — after a confirmation prompt
     /// when it's marked `confirm`/`dangerous`.
     pub(super) fn run_plugin(&mut self, plugin: crate::config::Plugin, arguments: &str) {
-        // `:ns-resources` rows are kinds, not objects a plugin could act on.
+        // `:ns-resources` and `:api-resources` rows are kinds, not objects a plugin could act on.
         if self.ns_resources_active() && plugin.target.as_deref() != Some("context") {
             self.flash_warn(&format!(
                 "plugin '{}' acts on objects; ns-resources rows are kinds",
+                plugin.name
+            ));
+            return;
+        }
+        if self.api_resources_active() && plugin.target.as_deref() != Some("context") {
+            self.flash_warn(&format!(
+                "plugin '{}' acts on objects; api-resources rows are kinds",
                 plugin.name
             ));
             return;
@@ -239,6 +246,19 @@ impl App {
         plugin: crate::config::Plugin,
         inputs: std::collections::BTreeMap<String, String>,
     ) {
+        let mutating = plugin.mutating.unwrap_or(true) || plugin.network_load;
+        if mutating && self.readonly {
+            let reason = if plugin.network_load {
+                "generates network load"
+            } else {
+                "may mutate (set mutating = false to allow)"
+            };
+            self.flash_warn(&format!(
+                "read-only mode — plugin '{}' {reason}",
+                plugin.name
+            ));
+            return;
+        }
         let mode = match plugin.output.as_deref() {
             Some("popup") => PluginMode::Popup,
             Some("report") => PluginMode::Report,
@@ -424,10 +444,34 @@ impl App {
         else {
             return;
         };
-        let cmd = truncate_cmd(&jobs[0].argv);
+        let arg_offset = if plugin.shell { 4 } else { 1 };
+        let preview_argv: Vec<String> = jobs[0]
+            .argv
+            .iter()
+            .enumerate()
+            .map(|(idx, value)| {
+                if let Some(raw) = idx.checked_sub(arg_offset).and_then(|i| plugin.args.get(i))
+                    && let Some(key) = raw
+                        .strip_prefix("${input.")
+                        .and_then(|s| s.strip_suffix('}'))
+                    && crate::redact::is_credential_key(key)
+                {
+                    crate::redact::REDACTED.to_string()
+                } else {
+                    value.clone()
+                }
+            })
+            .collect();
+        let cmd = truncate_cmd(&preview_argv);
         let input_preview = inputs
             .iter()
-            .map(|(k, v)| format!("{k}={v}"))
+            .map(|(k, v)| {
+                if crate::redact::is_credential_key(k) {
+                    format!("{k}={}", crate::redact::REDACTED)
+                } else {
+                    format!("{k}={v}")
+                }
+            })
             .collect::<Vec<_>>()
             .join(" ");
         let scope = format!(
@@ -455,13 +499,13 @@ impl App {
         } else {
             targets.len().to_string()
         };
-        self.stop_plugins();
         self.begin_guarded(
             ConfirmAction::Plugin {
                 jobs,
                 name: plugin.name,
                 mode,
                 timeout,
+                mutating,
             },
             label,
             level,
@@ -500,6 +544,7 @@ impl App {
                 if argv.is_empty() {
                     return;
                 }
+                self.stop_plugins();
                 self.flash = format!("plugin: {name}");
                 self.flash_err = false;
                 self.pending = Some(Suspend::Shell(argv));

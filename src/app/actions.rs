@@ -173,31 +173,23 @@ impl App {
             if force {
                 dp = dp.grace_period(0);
             }
-            let mut failed = false;
+            let mut errors = Vec::new();
             for (name, ns) in targets {
                 let api = kind.api(client.clone(), &ns);
                 if let Err(e) = api.delete(&name, &dp).await {
-                    failed = true;
-                    let _ = tx
-                        .send(Msg::Flash {
-                            generation: genr,
-                            claim,
-                            message: format!("delete {name} failed: {e}"),
-                            err: true,
-                        })
-                        .await;
+                    errors.push(format!("delete {name} failed: {e}"));
                 }
             }
-            if !failed {
-                let _ = tx
-                    .send(Msg::Flash {
-                        generation: genr,
-                        claim,
-                        message: done_label,
-                        err: false,
-                    })
-                    .await;
-            }
+            let err = !errors.is_empty();
+            let message = if err { errors.join("; ") } else { done_label };
+            let _ = tx
+                .send(Msg::Flash {
+                    generation: genr,
+                    claim,
+                    message,
+                    err,
+                })
+                .await;
         });
     }
 
@@ -385,8 +377,33 @@ impl App {
         let name = obj.metadata.name.clone().unwrap_or_default();
         let ns = obj.metadata.namespace.clone().unwrap_or_default();
         let container = default_container(obj);
+        let targets = [(name.clone(), ns.clone())];
+        let Some(level) = self.guard("shell", "pods", &targets, ConfirmLevel::None) else {
+            return;
+        };
+        let label = match &container {
+            Some(c) => format!("Attach to {name}:{c}?"),
+            None => format!("Attach to {name}?"),
+        };
+        self.begin_guarded(
+            ConfirmAction::Attach {
+                ns,
+                name: name.clone(),
+                container,
+            },
+            label,
+            level,
+            name,
+        );
+    }
+
+    pub(super) fn attach_into(&mut self, ns: String, pod: String, container: Option<String>) {
+        if self.deny_readonly() {
+            return;
+        }
+        self.note_action("attach", format!("{pod} in {ns}"));
         let mut argv = self.kubectl_base();
-        argv.extend(["attach".into(), "-it".into(), "-n".into(), ns, name]);
+        argv.extend(["attach".into(), "-it".into(), "-n".into(), ns, pod]);
         if let Some(c) = container {
             argv.extend(["-c".into(), c]);
         }
@@ -621,14 +638,15 @@ impl App {
         let genr = self.generation;
         let failure = failure.to_string();
         tokio::spawn(async move {
-            let copied = tokio::task::spawn_blocking(move || copy_to_clipboard(&text))
+            let outcome = tokio::task::spawn_blocking(move || copy_to_clipboard(&text))
                 .await
-                .unwrap_or(false);
+                .unwrap_or_default();
             let _ = tx
                 .send(Msg::ClipboardCopied {
                     generation: genr,
                     claim,
-                    copied,
+                    copied: outcome.copied,
+                    osc52: outcome.osc52,
                     success,
                     failure,
                 })
@@ -797,7 +815,7 @@ impl App {
             .unwrap_or_default()
             .to_string();
         self.prompt_label = format!("Chart version for {name}:");
-        self.prompt_kind = Some(PromptKind::ChartVersion { ns, name });
+        self.arm_prompt(PromptKind::ChartVersion { ns, name });
         self.mode = Mode::Prompt;
     }
 
@@ -840,13 +858,16 @@ impl App {
                 false,
             ),
             (Some(Action::Accept), _) => {
+                if self.deny_readonly() {
+                    return;
+                }
                 if let Some(i) = self.container_state.selected()
                     && let Some(container) = self.container_list.get(i).cloned()
                     && let Some((ns, name, plural)) = self.image_target.clone()
                 {
                     self.prompt_label = format!("New image for {container}:");
                     self.prompt_input = self.image_values.get(i).cloned().unwrap_or_default();
-                    self.prompt_kind = Some(PromptKind::SetImage {
+                    self.arm_prompt(PromptKind::SetImage {
                         ns,
                         name,
                         plural,
@@ -895,7 +916,8 @@ impl App {
         };
         let obj = obj.clone();
         let resource = self.kubectl_resource();
-        self.edit_object(resource, &obj);
+        let plural = self.kind_plural.clone();
+        self.edit_object(resource, &plural, &obj);
     }
 
     /// `e` in a YAML or describe view edits the object the document shows,
@@ -931,7 +953,7 @@ impl App {
 
     /// The identity check for [`Self::request_document_edit`] came back.
     pub(super) fn edit_document_object(&mut self, result: Result<Box<DynamicObject>, String>) {
-        if self.mode != Mode::Detail || !self.document_editable() {
+        if self.mode != Mode::Detail || !self.document_editable() || self.deny_readonly() {
             return;
         }
         let fresh = match result {
@@ -949,20 +971,24 @@ impl App {
             return;
         }
         let ar = &source.kind.ar;
+        let plural = ar.plural.to_lowercase();
         let resource = if ar.group.is_empty() {
             ar.plural.clone()
         } else {
             format!("{}.{}.{}", ar.plural, ar.version, ar.group)
         };
-        self.edit_object(resource, &fresh);
-        if self.mode == Mode::Confirm {
+        self.edit_object(resource, &plural, &fresh);
+        if matches!(self.mode, Mode::Confirm | Mode::Prompt) {
             self.confirm_return = Mode::Detail;
-        } else {
+        } else if self.pending.is_some() {
             self.reload_after_suspend = true;
         }
     }
 
-    fn edit_object(&mut self, resource: String, obj: &DynamicObject) {
+    fn edit_object(&mut self, resource: String, plural: &str, obj: &DynamicObject) {
+        if self.deny_readonly() {
+            return;
+        }
         let name = obj.metadata.name.clone().unwrap_or_default();
         let ns = obj.metadata.namespace.clone().unwrap_or_default();
         let edit_label = if ns.is_empty() {
@@ -970,31 +996,52 @@ impl App {
         } else {
             format!("{name} in {ns}")
         };
-        // A Flux-managed object gets its spec reverted on the next reconcile —
-        // warn (and confirm) before opening the editor.
-        let flux = flux_managed_by(obj);
+        // A GitOps- or controller-managed object gets its spec reverted on the
+        // next reconcile — warn (and confirm) before opening the editor.
+        let managed = managed_by(obj);
+        let base = if managed.is_some() {
+            ConfirmLevel::Plain
+        } else {
+            ConfirmLevel::None
+        };
+        let targets = [(name.clone(), ns.clone())];
+        let Some(level) = self.guard("edit", plural, &targets, base) else {
+            return;
+        };
+        let Some(level) = (if plural == "secrets" {
+            self.guard("secret-edit", plural, &targets, level)
+        } else {
+            Some(level)
+        }) else {
+            return;
+        };
         let mut argv = self.kubectl_base();
         argv.push("edit".into());
         if !ns.is_empty() {
             argv.push("-n".into());
             argv.push(ns);
         }
-        argv.extend(["--".into(), resource, name]);
-        match flux {
-            Some(owner) => {
-                self.confirm_label = format!(
-                    "⚠ Managed by {owner} — your edit will be reverted on the next reconcile. Edit anyway?"
-                );
-                self.confirm_action = Some(ConfirmAction::Edit {
-                    argv,
-                    label: edit_label,
-                });
-                self.mode = Mode::Confirm;
-            }
-            None => {
-                self.note_action("edit", edit_label);
-                self.pending = Some(Suspend::Shell(argv));
-            }
+        argv.extend(["--".into(), resource, name.clone()]);
+        let warning = managed.map(|owner| {
+            format!("⚠ Managed by {owner} — your edit will be reverted on the next reconcile.")
+        });
+        let label = match &warning {
+            Some(warning) => format!("{warning} Edit anyway?"),
+            None => format!("Edit {} {edit_label}?", trim_s(plural)),
+        };
+        self.begin_guarded(
+            ConfirmAction::Edit {
+                argv,
+                label: edit_label,
+            },
+            label,
+            level,
+            name,
+        );
+        if self.mode == Mode::Prompt
+            && let Some(warning) = warning
+        {
+            self.prompt_label = format!("{warning}\n\n{}", self.prompt_label);
         }
     }
 
@@ -1011,18 +1058,35 @@ impl App {
         };
         let name = obj.metadata.name.clone().unwrap_or_default();
         let ns = obj.metadata.namespace.clone().unwrap_or_default();
+        self.request_exec_target(ns, name, None);
+    }
+
+    pub(super) fn request_exec_target(
+        &mut self,
+        ns: String,
+        name: String,
+        container: Option<String>,
+    ) {
+        if self.deny_readonly() {
+            return;
+        }
         // Shell is gated by guardrails (deny / confirm) but has no default
         // confirmation, so an unguarded shell opens straight away.
         let targets = [(name.clone(), ns.clone())];
         let Some(level) = self.guard("shell", "pods", &targets, ConfirmLevel::None) else {
             return;
         };
+        let label = match &container {
+            Some(c) => format!("Shell into {name}:{c}?"),
+            None => format!("Shell into {name}?"),
+        };
         self.begin_guarded(
             ConfirmAction::Exec {
                 ns,
                 name: name.clone(),
+                container,
             },
-            format!("Shell into {name}?"),
+            label,
             level,
             name,
         );
@@ -1034,8 +1098,13 @@ impl App {
         if self.deny_readonly() {
             return;
         }
-        let container =
-            container.or_else(|| default_container(self.store.get(&format!("{ns}/{pod}"))?));
+        let container = container.or_else(|| {
+            let obj = self
+                .store
+                .get(&format!("{ns}/{pod}"))
+                .or_else(|| self.store.get(&format!("pods/{ns}/{pod}")))?;
+            default_container(obj)
+        });
         self.shell_target = Some(ShellTarget {
             ns: ns.clone(),
             pod: pod.clone(),
@@ -1100,7 +1169,7 @@ impl App {
             None => format!("Debug image for {name} (⏎ to accept):"),
         };
         self.prompt_input = self.debug.image.clone();
-        self.prompt_kind = Some(PromptKind::Debug {
+        self.arm_prompt(PromptKind::Debug {
             ns,
             pod: name,
             target,
@@ -1228,9 +1297,9 @@ impl App {
         );
     }
 
-    /// Launch `kubectl debug node/<node>` and suspend into it, tracking the
-    /// `(namespace, node)` so `:debug-clean` can delete the debugger pod later
-    /// (kubectl leaves it running after the session).
+    /// Launch `kubectl debug node/<node>` and suspend into it, pinning a unique
+    /// `-c` container name so `:debug-clean` deletes only debugger pods sofka
+    /// itself created (kubectl leaves them running after the session).
     pub(super) fn do_node_debug(
         &mut self,
         node: String,
@@ -1239,7 +1308,12 @@ impl App {
         profile: Option<String>,
     ) {
         self.note_action(format!("node-debug ({image})"), format!("node/{node}"));
-        let entry = (namespace.clone(), node.clone());
+        let container = node_debug_container_name();
+        let entry = LaunchedNodeDebugger {
+            namespace: namespace.clone(),
+            node: node.clone(),
+            container: container.clone(),
+        };
         if !self.launched_node_debuggers.contains(&entry) {
             self.launched_node_debuggers.push(entry);
         }
@@ -1250,6 +1324,8 @@ impl App {
             "-it".into(),
             "-n".into(),
             namespace,
+            "-c".into(),
+            container,
             format!("--image={image}"),
         ]);
         if let Some(p) = profile {
@@ -1260,7 +1336,8 @@ impl App {
     }
 
     /// `:debug-clean` — delete the node debugger pods sofka launched this
-    /// session (after a confirm). No-op with a flash when none were launched.
+    /// session, gated by read-only mode and the `delete` guardrail on `pods`.
+    /// No-op with a flash when none were launched.
     pub(super) fn request_debug_cleanup(&mut self) {
         if self.deny_readonly() {
             return;
@@ -1269,24 +1346,45 @@ impl App {
             self.flash_warn("no node debuggers launched this session");
             return;
         }
-        let nodes: Vec<&str> = self
+        let targets: Vec<(String, String)> = self
             .launched_node_debuggers
             .iter()
-            .map(|(_, node)| node.as_str())
+            .map(|d| (format!("node-debugger-{}", d.node), d.namespace.clone()))
             .collect();
-        self.confirm_label = format!(
+        let Some(level) = self.guard("delete", "pods", &targets, ConfirmLevel::Plain) else {
+            return;
+        };
+        let mut nodes: Vec<&str> = self
+            .launched_node_debuggers
+            .iter()
+            .map(|d| d.node.as_str())
+            .collect();
+        nodes.sort_unstable();
+        nodes.dedup();
+        let label = format!(
             "Delete node debugger pod(s) on {} launched this session?",
             nodes.join(", ")
         );
-        self.confirm_action = Some(ConfirmAction::CleanupDebuggers);
-        self.mode = Mode::Confirm;
+        let hint = if nodes.len() == 1 {
+            nodes[0].to_string()
+        } else {
+            self.launched_node_debuggers.len().to_string()
+        };
+        self.begin_guarded(ConfirmAction::CleanupDebuggers, label, level, hint);
     }
 
     /// Delete every `node-debugger-*` pod scheduled on a tracked node, in its
-    /// tracked namespace — the pods `kubectl debug node` creates. Matching on
-    /// the name prefix *and* `spec.nodeName` avoids touching unrelated pods.
+    /// tracked namespace, carrying the unique container name sofka minted for
+    /// it. Keeps failed entries tracked so `:debug-clean` can be retried.
     pub(super) fn do_cleanup_debuggers(&mut self) {
-        let targets = std::mem::take(&mut self.launched_node_debuggers);
+        let targets = self.launched_node_debuggers.clone();
+        if targets.is_empty() {
+            return;
+        }
+        let mut nodes: Vec<&str> = targets.iter().map(|d| d.node.as_str()).collect();
+        nodes.sort_unstable();
+        nodes.dedup();
+        self.note_action("debug-clean", nodes.join(", "));
         let claim = self.claim_status(format!("cleaning up {} node debugger(s)…", targets.len()));
         let client = self.cluster.client.clone();
         let tx = self.tx.clone();
@@ -1294,18 +1392,23 @@ impl App {
         tokio::spawn(async move {
             let mut deleted = 0usize;
             let mut failed: Vec<String> = Vec::new();
-            for (ns, node) in targets {
-                let pods: Api<Pod> = Api::namespaced(client.clone(), &ns);
+            let mut cleaned: Vec<LaunchedNodeDebugger> = Vec::new();
+            for entry in targets {
+                let pods: Api<Pod> = Api::namespaced(client.clone(), &entry.namespace);
                 let listed = pods
-                    .list(&ListParams::default().fields(&format!("spec.nodeName={node}")))
+                    .list(&ListParams::default().fields(&format!("spec.nodeName={}", entry.node)))
                     .await;
                 let list = match listed {
                     Ok(l) => l,
                     Err(e) => {
-                        failed.push(format!("{ns} (node {node}): list failed: {e}"));
+                        failed.push(format!(
+                            "{} (node {}): list failed: {e}",
+                            entry.namespace, entry.node
+                        ));
                         continue;
                     }
                 };
+                let mut entry_failed = false;
                 for pod in list.items {
                     let Some(name) = pod.metadata.name.as_deref() else {
                         continue;
@@ -1313,10 +1416,23 @@ impl App {
                     if !name.starts_with("node-debugger-") {
                         continue;
                     }
+                    let owns_container = pod.spec.as_ref().is_some_and(|spec| {
+                        spec.containers.iter().any(|c| c.name == entry.container)
+                    });
+                    if !owns_container {
+                        continue;
+                    }
                     match pods.delete(name, &DeleteParams::default()).await {
                         Ok(_) => deleted += 1,
-                        Err(e) => failed.push(format!("{ns}/{name}: {e}")),
+                        Err(kube::Error::Api(status)) if status.code == 404 => {}
+                        Err(e) => {
+                            entry_failed = true;
+                            failed.push(format!("{}/{name}: {e}", entry.namespace));
+                        }
                     }
+                }
+                if !entry_failed {
+                    cleaned.push(entry);
                 }
             }
             let _ = tx
@@ -1325,6 +1441,7 @@ impl App {
                     claim,
                     deleted,
                     failed,
+                    cleaned,
                 })
                 .await;
         });
@@ -1376,7 +1493,7 @@ impl App {
             })
             .collect();
         self.prompt_input.clear();
-        self.prompt_kind = Some(PromptKind::Scale { targets });
+        self.arm_prompt(PromptKind::Scale { targets });
         self.mode = Mode::Prompt;
     }
 
@@ -1738,6 +1855,159 @@ impl App {
         crate::theme::set(palette);
         self.active_skin = Some(name);
     }
+}
+
+/// Which lifecycle event is applying a resolved configuration to [`App`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigApplyMode {
+    Startup,
+    Reload,
+    ContextSwitch,
+}
+
+/// Warnings collected while applying a [`crate::config::Resolved`] config.
+#[derive(Debug, Default)]
+pub struct AppliedConfig {
+    pub warnings: Vec<String>,
+    pub view_warnings: Vec<String>,
+}
+
+impl App {
+    /// Apply a resolved configuration to [`App`]. Shared across startup,
+    /// `:reload`, and `:ctx` switches so all three paths stay in sync; `mode`
+    /// gates only intentional lifecycle differences (startup-only session
+    /// toggles and journal setup, skin precedence, and layout pruning).
+    pub fn apply_config(
+        &mut self,
+        resolved: crate::config::Resolved,
+        mode: ConfigApplyMode,
+    ) -> AppliedConfig {
+        let cfg = resolved.config;
+        let mut warnings = resolved.warnings;
+
+        if matches!(mode, ConfigApplyMode::Startup) {
+            if let Err(error) = self.journal.configure(&cfg.journal) {
+                warnings.push(error);
+            }
+            self.compact = cfg.compact_mode;
+            self.detail.wrap = cfg.detail_wrap;
+            self.rbac.rule_list = cfg.rbac_rule_list;
+            self.mouse_enabled = cfg.mouse.unwrap_or(false);
+        }
+
+        self.mouse_scroll_lines =
+            crate::config::mouse_scroll_lines(cfg.mouse_scroll_lines, &mut warnings);
+        warnings.extend(cfg.validation_warnings());
+
+        self.user_aliases = cfg.aliases;
+        self.namespace_favorites = cfg.favorite_namespaces;
+        self.remember_sort = cfg.remember_sort.unwrap_or(true);
+        self.hide_header = cfg.hide_header;
+        self.terminal_title = cfg.terminal_title.unwrap_or(true);
+        self.update_check = cfg.update_check.unwrap_or(true);
+        self.save_dir = cfg.save_dir;
+        self.plugins = cfg.plugins;
+        self.bookmarks = cfg.bookmarks;
+        self.workspaces = cfg.workspaces;
+        self.guardrails = cfg.guardrails;
+        self.debug = cfg.debug;
+        self.bundle_cfg = cfg.bundle;
+        self.pvc_cfg = cfg.pvc_explore;
+        let logs_fullscreen = cfg.logs.fullscreen;
+        self.apply_logs_config(cfg.logs);
+        if matches!(mode, ConfigApplyMode::Startup) {
+            // Seed the session toggle once; later `F` presses (and per-context
+            // config reloads) don't fight the user's in-session choice.
+            self.logs.fullscreen = logs_fullscreen;
+        }
+        self.fleet_cfg = cfg.fleet;
+        // Running forwards keep running; config updates only refresh saved definitions.
+        self.forwards_cfg = cfg.forwards;
+        self.notify_cfg = cfg.notify;
+
+        warnings.extend(self.configure_keys(&cfg.keys));
+
+        let (views, view_warnings) = crate::views::compile(&cfg.views);
+        self.user_views = views;
+        warnings.extend(view_warnings.iter().cloned());
+        if !matches!(mode, ConfigApplyMode::Startup) {
+            warnings.extend(self.prune_layouts());
+        }
+
+        let (thresholds, threshold_warnings) = crate::thresholds::compile(&cfg.thresholds);
+        self.thresholds = thresholds;
+        warnings.extend(threshold_warnings);
+
+        let (node_roles, role_warnings) = cfg.node_roles.compile();
+        self.node_roles = Arc::new(node_roles);
+        warnings.extend(role_warnings);
+
+        let (log_provider, provider_warnings) =
+            crate::providers::compile(cfg.providers.logs.as_ref());
+        self.log_provider = log_provider;
+        warnings.extend(provider_warnings);
+
+        let (log_link, link_warnings) = crate::providers::compile_link(cfg.providers.logs.as_ref());
+        self.log_link = log_link;
+        self.log_provider_configured = cfg.providers.logs.is_some();
+        warnings.extend(link_warnings);
+
+        let (metrics_provider, metrics_warnings) =
+            crate::providers::compile_metrics(cfg.providers.metrics.as_ref());
+        self.metrics_provider = metrics_provider;
+        warnings.extend(metrics_warnings);
+
+        self.skin_colors = cfg.skin.colors;
+        self.readonly = self.readonly_override.unwrap_or(cfg.readonly);
+        let (badge, badge_warnings) = cfg.context_badge.compile();
+        self.context_badge = badge;
+        warnings.extend(badge_warnings);
+        self.configure_native_describe(cfg.experimental.native_describe);
+
+        self.cluster.set_user_aliases(&self.user_aliases);
+        if matches!(mode, ConfigApplyMode::Reload) && self.api_resources_active() {
+            self.populate_api_resources_store();
+        }
+
+        crate::theme::set_background(cfg.skin.background);
+        crate::theme::set_cursor_style(crate::theme::resolve_cursor_style(
+            cfg.skin.cursor.as_deref(),
+        ));
+        if matches!(mode, ConfigApplyMode::Reload)
+            // The skin named by the base config (if any) becomes the session skin
+            // again — a reload is an explicit "use what the files say now". With
+            // none configured, the current session skin (auto-detected or the last
+            // `:skin` choice) stays put.
+            && let Some(name) = self.config.resolve_read_only("", "").config.skin.name
+        {
+            self.session_skin = Some(name);
+        }
+        let skin_name = match mode {
+            ConfigApplyMode::Startup => resolved
+                .skin_override
+                .as_deref()
+                .or(self.active_skin.as_deref())
+                .or(self.session_skin.as_deref())
+                .or(cfg.skin.name.as_deref()),
+            ConfigApplyMode::Reload | ConfigApplyMode::ContextSwitch => resolved
+                .skin_override
+                .as_deref()
+                .or(self.session_skin.as_deref()),
+        };
+        warnings.extend(crate::theme::validate_skin(skin_name, &self.skin_colors));
+        warnings.extend(crate::theme::validate_cursor_style(
+            cfg.skin.cursor.as_deref(),
+        ));
+        if !matches!(mode, ConfigApplyMode::Startup) {
+            self.apply_context_skin(resolved.skin_override);
+        }
+
+        self.config_warnings = warnings.clone();
+        AppliedConfig {
+            warnings,
+            view_warnings,
+        }
+    }
 
     /// `:reload` — re-read the configuration from disk and apply it live:
     /// aliases, plugins, custom views, the log provider, skin (+ per-swatch overrides),
@@ -1760,85 +2030,7 @@ impl App {
         let resolved = self
             .config
             .resolve(&self.cluster.context, &self.cluster.cluster_name);
-        let mut warnings = resolved.warnings;
-        self.user_aliases = resolved.config.aliases;
-        self.namespace_favorites = resolved.config.favorite_namespaces;
-        self.remember_sort = resolved.config.remember_sort.unwrap_or(true);
-        self.mouse_scroll_lines =
-            crate::config::mouse_scroll_lines(resolved.config.mouse_scroll_lines, &mut warnings);
-        self.hide_header = resolved.config.hide_header;
-        self.terminal_title = resolved.config.terminal_title.unwrap_or(true);
-        self.update_check = resolved.config.update_check.unwrap_or(true);
-        self.save_dir = resolved.config.save_dir;
-        self.plugins = resolved.config.plugins;
-        self.bookmarks = resolved.config.bookmarks;
-        self.workspaces = resolved.config.workspaces;
-        self.guardrails = resolved.config.guardrails;
-        self.debug = resolved.config.debug;
-        self.bundle_cfg = resolved.config.bundle;
-        self.pvc_cfg = resolved.config.pvc_explore;
-        self.apply_logs_config(resolved.config.logs);
-        self.fleet_cfg = resolved.config.fleet;
-        // Running forwards keep running; :reload only refreshes what's saved.
-        self.forwards_cfg = resolved.config.forwards;
-        self.notify_cfg = resolved.config.notify;
-        warnings.extend(crate::config::plugin_warnings(&self.plugins));
-        warnings.extend(crate::config::bookmark_warnings(&self.bookmarks));
-        warnings.extend(crate::config::workspace_warnings(&self.workspaces));
-        warnings.extend(crate::config::guardrail_warnings(&self.guardrails));
-        warnings.extend(crate::config::forward_warnings(&self.forwards_cfg));
-        warnings.extend(crate::config::notify_warnings(&self.notify_cfg));
-        warnings.extend(crate::config::pvc_explore_warnings(&self.pvc_cfg));
-        warnings.extend(crate::config::logs_warnings(&self.logs_cfg));
-        warnings.extend(self.configure_keys(&resolved.config.keys));
-        let (views, view_warnings) = crate::views::compile(&resolved.config.views);
-        self.user_views = views;
-        warnings.extend(view_warnings);
-        warnings.extend(self.prune_layouts());
-        let (thresholds, threshold_warnings) =
-            crate::thresholds::compile(&resolved.config.thresholds);
-        self.thresholds = thresholds;
-        let (node_roles, role_warnings) = resolved.config.node_roles.compile();
-        self.node_roles = Arc::new(node_roles);
-        warnings.extend(role_warnings);
-        warnings.extend(threshold_warnings);
-        let (log_provider, provider_warnings) =
-            crate::providers::compile(resolved.config.providers.logs.as_ref());
-        self.log_provider = log_provider;
-        warnings.extend(provider_warnings);
-        let (log_link, link_warnings) =
-            crate::providers::compile_link(resolved.config.providers.logs.as_ref());
-        self.log_link = log_link;
-        self.log_provider_configured = resolved.config.providers.logs.is_some();
-        warnings.extend(link_warnings);
-        let (metrics_provider, metrics_warnings) =
-            crate::providers::compile_metrics(resolved.config.providers.metrics.as_ref());
-        self.metrics_provider = metrics_provider;
-        warnings.extend(metrics_warnings);
-        self.skin_colors = resolved.config.skin.colors;
-        self.readonly = self.readonly_override.unwrap_or(resolved.config.readonly);
-        let (badge, badge_warnings) = resolved.config.context_badge.compile();
-        self.context_badge = badge;
-        warnings.extend(badge_warnings);
-        self.configure_native_describe(resolved.config.experimental.native_describe);
-        self.cluster.add_aliases(&self.user_aliases);
-        crate::theme::set_background(resolved.config.skin.background);
-        // The skin named by the base config (if any) becomes the session skin
-        // again — a reload is an explicit "use what the files say now". With
-        // none configured, the current session skin (auto-detected or the last
-        // `:skin` choice) stays put.
-        if let Some(name) = self.config.resolve("", "").config.skin.name {
-            self.session_skin = Some(name);
-        }
-        warnings.extend(crate::theme::validate_skin(
-            resolved
-                .skin_override
-                .as_deref()
-                .or(self.session_skin.as_deref()),
-            &self.skin_colors,
-        ));
-        self.apply_context_skin(resolved.skin_override);
-        self.config_warnings = warnings;
+        self.apply_config(resolved, ConfigApplyMode::Reload);
         self.refresh_view_spec();
         self.apply_view_sort();
         if self.config_warnings.is_empty() {
@@ -1858,6 +2050,13 @@ impl App {
     pub(super) fn open_config_info(&mut self) {
         self.set_return_mode();
         let mut lines: Vec<String> = vec!["Sources".into()];
+        for path in self.config.xdg_dropin_paths() {
+            lines.push(format!(
+                "  {} ({})",
+                path.display(),
+                crate::config::dropin_state(&path)
+            ));
+        }
         let base_paths = self.config.base_paths();
         if base_paths.is_empty() {
             lines.push("  no config directory - using defaults".into());
@@ -2074,7 +2273,7 @@ impl App {
             format!("Download from {target} — remote path:")
         };
         self.prompt_input.clear();
-        self.prompt_kind = Some(PromptKind::Transfer {
+        self.arm_prompt(PromptKind::Transfer {
             ns,
             pod,
             container,
@@ -2096,6 +2295,10 @@ impl App {
         src: String,
         dest: String,
     ) {
+        if let Err(e) = self.cp_argv(&ns, &pod, container.as_deref(), upload, &src, &dest) {
+            self.flash_warn(&e);
+            return;
+        }
         if !upload {
             self.start_transfer(ns, pod, container, false, src, dest);
             return;
@@ -2147,7 +2350,10 @@ impl App {
         argv
     }
 
-    /// The `kubectl cp` argv for a transfer, pinned to the active context.
+    /// Validate paths and build the `kubectl cp` argv for a transfer, pinned
+    /// to the active context. `--` terminates flag parsing before paths, and
+    /// `:` is rejected because `kubectl cp` splits on `:` to separate pod from
+    /// path.
     pub(super) fn cp_argv(
         &self,
         ns: &str,
@@ -2156,7 +2362,19 @@ impl App {
         upload: bool,
         src: &str,
         dest: &str,
-    ) -> Vec<String> {
+    ) -> Result<Vec<String>, String> {
+        for (label, value) in [
+            ("namespace", ns),
+            ("pod", pod),
+            ("source path", src),
+            ("destination path", dest),
+        ] {
+            if value.contains(':') {
+                return Err(format!(
+                    "kubectl cp cannot address {label} {value:?} — a ':' separates pod from path"
+                ));
+            }
+        }
         let (from, to) = if upload {
             (src.to_string(), format!("{pod}:{dest}"))
         } else {
@@ -2167,9 +2385,10 @@ impl App {
         if let Some(c) = container {
             argv.extend(["-c".into(), c.to_string()]);
         }
+        argv.push("--".into());
         argv.push(from);
         argv.push(to);
-        argv
+        Ok(argv)
     }
 
     /// Run `kubectl cp` off-thread, reporting progress and flashing the
@@ -2190,7 +2409,13 @@ impl App {
         src: String,
         dest: String,
     ) {
-        let job = self.begin_transfer(ns, pod, container, upload, src, dest);
+        let job = match self.begin_transfer(ns, pod, container, upload, src, dest) {
+            Ok(job) => job,
+            Err(e) => {
+                self.flash_warn(&e);
+                return;
+            }
+        };
         // Never under test: `kubectl cp` here would reach the developer's own
         // current context. Everything the tests need is either in the job
         // (which they build the same way) or in the messages the task would
@@ -2212,8 +2437,8 @@ impl App {
         upload: bool,
         src: String,
         dest: String,
-    ) -> super::transfer::TransferJob {
-        let argv = self.cp_argv(&ns, &pod, container.as_deref(), upload, &src, &dest);
+    ) -> Result<super::transfer::TransferJob, String> {
+        let argv = self.cp_argv(&ns, &pod, container.as_deref(), upload, &src, &dest)?;
         let (from, to) = (&argv[argv.len() - 2], &argv[argv.len() - 1]);
         let label = format!("copying {from} → {to}");
         self.note_action(
@@ -2221,8 +2446,9 @@ impl App {
             format!("{pod} in {ns}"),
         );
         let claim = self.claim_status(format!("{label}…"));
+        self.acquire_pvc_helper_transfer(&ns, &pod, claim);
         let known = self.register_transfer(claim, label, upload, &src);
-        super::transfer::TransferJob {
+        Ok(super::transfer::TransferJob {
             cp: argv,
             // `-i` for an upload only: its watcher stops when stdin closes,
             // and a download's one-shot `du` has nothing to wait for.
@@ -2234,7 +2460,7 @@ impl App {
             claim,
             generation: self.generation,
             tx: self.tx.clone(),
-        }
+        })
     }
 
     /// Open the `t` action menu (Flux suspend/resume, CronJob
@@ -2256,6 +2482,9 @@ impl App {
         }
         self.action_menu_targets = targets;
         self.action_menu_objects = self.action_target_objects();
+        self.action_menu_kind = self.kind.clone();
+        self.action_menu_return = Mode::Table;
+        self.action_menu_selective.clear();
         self.flux_menu_state.select(Some(0));
         self.mode = Mode::FluxMenu;
     }
@@ -2267,7 +2496,9 @@ impl App {
             (Some(Action::Back), _) | (Some(Action::Close), _) => {
                 self.action_menu_targets.clear();
                 self.action_menu_objects.clear();
-                self.mode = Mode::Table;
+                self.action_menu_kind = None;
+                self.action_menu_selective.clear();
+                self.mode = std::mem::replace(&mut self.action_menu_return, Mode::Table);
             }
             (Some(Action::Down), _) => list_step(&mut self.flux_menu_state, len, true),
             (Some(Action::Up), _) => list_step(&mut self.flux_menu_state, len, false),
@@ -2291,18 +2522,26 @@ impl App {
                     .copied();
                 let targets = std::mem::take(&mut self.action_menu_targets);
                 let objects = std::mem::take(&mut self.action_menu_objects);
-                self.mode = Mode::Table;
+                let kind = self.action_menu_kind.take().or_else(|| self.kind.clone());
+                let selective = std::mem::take(&mut self.action_menu_selective);
+                let back = std::mem::replace(&mut self.action_menu_return, Mode::Table);
+                let from_argocd = back == Mode::Argocd;
+                self.mode = back;
+                if choice.is_some_and(|c| c != "Cancel") && self.deny_readonly() {
+                    return;
+                }
+                let is_argocd = kind.as_ref().is_some_and(Self::is_argocd_kind);
                 match choice {
                     Some("Suspend") => {
-                        if self.argocd_kind() {
-                            self.do_argocd_suspend(targets, true);
+                        if is_argocd && let Some(kind) = kind {
+                            self.do_argocd_suspend(kind, targets, true, from_argocd);
                         } else {
                             self.do_flux_suspend(targets, true);
                         }
                     }
                     Some("Resume") => {
-                        if self.argocd_kind() {
-                            self.do_argocd_suspend(targets, false);
+                        if is_argocd && let Some(kind) = kind {
+                            self.do_argocd_suspend(kind, targets, false, from_argocd);
                         } else {
                             self.do_flux_suspend(targets, false);
                         }
@@ -2311,12 +2550,35 @@ impl App {
                         self.do_flux_reconcile(targets, choice == Some("Force reconcile"));
                     }
                     Some("Refresh" | "Hard refresh") => {
-                        self.do_argocd_refresh(targets, choice == Some("Hard refresh"));
+                        if let Some(kind) = kind {
+                            self.do_argocd_refresh(
+                                kind,
+                                targets,
+                                choice == Some("Hard refresh"),
+                                from_argocd,
+                            );
+                        }
                     }
                     Some("Sync now") => {
-                        self.do_argocd_sync(targets, false);
+                        if let Some(kind) = kind {
+                            self.do_argocd_sync(kind, targets, false, from_argocd, Vec::new());
+                        }
                     }
-                    Some("Sync with prune") => self.request_argocd_sync_prune(targets),
+                    Some("Sync with prune") => {
+                        if let Some(kind) = kind {
+                            self.request_argocd_sync_prune(kind, targets, from_argocd, Vec::new());
+                        }
+                    }
+                    Some("Sync selected") => {
+                        if let Some(kind) = kind {
+                            self.do_argocd_sync(kind, targets, false, from_argocd, selective);
+                        }
+                    }
+                    Some("Sync selected with prune") => {
+                        if let Some(kind) = kind {
+                            self.request_argocd_sync_prune(kind, targets, from_argocd, selective);
+                        }
+                    }
                     Some("Trigger now") => self.do_trigger_cronjobs(objects),
                     _ => {} // "Cancel" or nothing selected — do nothing.
                 }
@@ -2418,13 +2680,17 @@ impl App {
     /// survive the round-trip. ApplicationSets stash `applicationsSync` and set
     /// it to `create-only` on suspend (no `none` mode exists). Each target is
     /// GET-then-patched so the stash is built from the live object.
-    pub(super) fn do_argocd_suspend(&mut self, targets: Vec<(String, String)>, suspend: bool) {
-        let Some(kind) = self.kind.clone() else {
-            return;
-        };
+    pub(super) fn do_argocd_suspend(
+        &mut self,
+        kind: Kind,
+        targets: Vec<(String, String)>,
+        suspend: bool,
+        from_argocd: bool,
+    ) {
         if targets.is_empty() {
             return; // see `do_flux_suspend`
         }
+        let plural = kind.ar.plural.clone();
         let label = self.action_label(&targets);
         self.note_action(if suspend { "suspend" } else { "resume" }, label);
         let verb = if suspend { "suspending" } else { "resuming" };
@@ -2432,65 +2698,66 @@ impl App {
         let progress = if targets.len() == 1 {
             format!("{verb} {}…", targets[0].0)
         } else {
-            format!("{verb} {} {}…", targets.len(), self.kind_plural)
+            format!("{verb} {} {plural}…", targets.len())
         };
         let claim = self.claim_status(progress);
-        self.clear_marks();
+        if from_argocd {
+            self.argocd_refresh_claims.insert(claim);
+            self.argocd_marked.clear();
+        } else {
+            self.clear_marks();
+        }
         let ok_message = if targets.len() == 1 {
             format!("{verb_done} {}", targets[0].0)
         } else {
-            format!("{verb_done} {} {}", targets.len(), self.kind_plural)
+            format!("{verb_done} {} {plural}", targets.len())
         };
-        let is_app = self.argocd_app_kind();
+        let is_app = Self::is_argocd_app_kind(&kind);
         let client = self.cluster.client.clone();
         let tx = self.tx.clone();
         let genr = self.generation;
         tokio::spawn(async move {
-            let mut failed = false;
+            const MAX_ATTEMPTS: usize = 5;
+            let mut errors = Vec::new();
             for (name, ns) in targets {
                 let api = kind.api(client.clone(), &ns);
-                let obj = match api.get(&name).await {
-                    Ok(o) => o,
-                    Err(e) => {
-                        failed = true;
-                        let _ = tx
-                            .send(Msg::Flash {
-                                generation: genr,
-                                claim,
-                                message: format!("{verb} {name} failed: {e}"),
-                                err: true,
-                            })
-                            .await;
-                        continue;
+                for attempt in 1..=MAX_ATTEMPTS {
+                    let obj = match api.get(&name).await {
+                        Ok(o) => o,
+                        Err(e) => {
+                            errors.push(format!("{verb} {name} failed: {e}"));
+                            break;
+                        }
+                    };
+                    let patch = if is_app {
+                        Patch::Merge(argocd_suspend_patch(&obj, suspend))
+                    } else {
+                        Patch::Merge(argocd_appset_suspend_patch(&obj, suspend))
+                    };
+                    match api.patch(&name, &PatchParams::default(), &patch).await {
+                        Ok(_) => break,
+                        Err(kube::Error::Api(status))
+                            if status.code == 409 && attempt < MAX_ATTEMPTS =>
+                        {
+                            continue;
+                        }
+                        Err(e) => {
+                            errors.push(format!("{verb} {name} failed: {e}"));
+                            break;
+                        }
                     }
-                };
-                let patch = if is_app {
-                    Patch::Merge(argocd_suspend_patch(&obj, suspend))
-                } else {
-                    Patch::Merge(argocd_appset_suspend_patch(&obj, suspend))
-                };
-                if let Err(e) = api.patch(&name, &PatchParams::default(), &patch).await {
-                    failed = true;
-                    let _ = tx
-                        .send(Msg::Flash {
-                            generation: genr,
-                            claim,
-                            message: format!("{verb} {name} failed: {e}"),
-                            err: true,
-                        })
-                        .await;
                 }
             }
-            if !failed {
-                let _ = tx
-                    .send(Msg::Flash {
-                        generation: genr,
-                        claim,
-                        message: ok_message,
-                        err: false,
-                    })
-                    .await;
-            }
+            let err = !errors.is_empty();
+            let message = if err { errors.join("; ") } else { ok_message };
+            let _ = tx
+                .send(Msg::Flash {
+                    generation: genr,
+                    claim,
+                    message,
+                    err,
+                })
+                .await;
         });
     }
 
@@ -2498,13 +2765,17 @@ impl App {
     /// patch only requests a comparison, so it does not confirm; with
     /// automated sync enabled, an OutOfSync result then syncs (and prunes, if
     /// configured) as the next periodic reconcile would.
-    pub(super) fn do_argocd_refresh(&mut self, targets: Vec<(String, String)>, hard: bool) {
-        let Some(kind) = self.kind.clone() else {
-            return;
-        };
+    pub(super) fn do_argocd_refresh(
+        &mut self,
+        kind: Kind,
+        targets: Vec<(String, String)>,
+        hard: bool,
+        from_argocd: bool,
+    ) {
         if targets.is_empty() {
             return; // see `do_flux_suspend`
         }
+        let plural = kind.ar.plural.clone();
         let now = k8s_openapi::jiff::Timestamp::now().to_string();
         let (action, verb) = if hard {
             ("hard refresh", "hard refreshing")
@@ -2516,14 +2787,19 @@ impl App {
         let progress = if targets.len() == 1 {
             format!("{verb} {}…", targets[0].0)
         } else {
-            format!("{verb} {} {}…", targets.len(), self.kind_plural)
+            format!("{verb} {} {plural}…", targets.len())
         };
         let claim = self.claim_status(progress);
-        self.clear_marks();
+        if from_argocd {
+            self.argocd_refresh_claims.insert(claim);
+            self.argocd_marked.clear();
+        } else {
+            self.clear_marks();
+        }
         let ok_message = if targets.len() == 1 {
             format!("{action} requested: {}", targets[0].0)
         } else {
-            format!("{action} requested: {} {}", targets.len(), self.kind_plural)
+            format!("{action} requested: {} {plural}", targets.len())
         };
         self.spawn_patch_action(
             kind,
@@ -2537,68 +2813,159 @@ impl App {
 
     /// Trigger an ArgoCD Application sync by patching the top-level `operation`
     /// field — the same mechanism the ArgoCD API server's `SyncApplication`
-    /// endpoint uses. The controller fills in the revision from `spec.source`.
-    pub(super) fn do_argocd_sync(&mut self, targets: Vec<(String, String)>, prune: bool) {
-        let Some(kind) = self.kind.clone() else {
-            return;
-        };
+    /// endpoint uses. Each target is GET-then-patched so `syncOptions` and
+    /// `retry` are copied from the live `spec.syncPolicy` (the controller reads
+    /// them only from `operation`, while filling in the revision from
+    /// `spec.source`). A target whose operation is still pending or running is
+    /// refused, as `SyncApplication` does; the other targets still sync.
+    pub(super) fn do_argocd_sync(
+        &mut self,
+        kind: Kind,
+        targets: Vec<(String, String)>,
+        prune: bool,
+        from_argocd: bool,
+        resources: Vec<crate::argocd::ResourceRef>,
+    ) {
         if targets.is_empty() {
             return; // see `do_flux_suspend`
         }
-        let label = self.action_label(&targets);
+        let plural = kind.ar.plural.clone();
         let (verb, suffix) = if prune {
             ("sync with prune", " with prune")
         } else {
             ("sync", "")
         };
+        let selective_scope = match resources.as_slice() {
+            [] => None,
+            [one] => Some(one.label()),
+            many => Some(format!("{} resources", many.len())),
+        };
+        let label = match &selective_scope {
+            Some(scope) => format!("{scope} in {}", self.action_label(&targets)),
+            None => self.action_label(&targets),
+        };
         self.note_action(verb, label);
-        let progress = if targets.len() == 1 {
-            format!("syncing {}{suffix}…", targets[0].0)
-        } else {
-            format!("syncing {} {}{suffix}…", targets.len(), self.kind_plural)
+        let progress = match (&selective_scope, targets.as_slice()) {
+            (Some(scope), [(name, _)]) => format!("syncing {scope} in {name}{suffix}…"),
+            (_, [(name, _)]) => format!("syncing {name}{suffix}…"),
+            _ => format!("syncing {} {plural}{suffix}…", targets.len()),
         };
         let claim = self.claim_status(progress);
-        self.clear_marks();
-        let ok_message = if targets.len() == 1 {
-            format!("{verb} requested: {}", targets[0].0)
+        if from_argocd {
+            self.argocd_refresh_claims.insert(claim);
+            self.argocd_marked.clear();
         } else {
-            format!("{verb} requested: {} {}", targets.len(), self.kind_plural)
+            self.clear_marks();
+        }
+        let ok_message = match (&selective_scope, targets.as_slice()) {
+            (Some(scope), [(name, _)]) => format!("{verb} requested: {scope} in {name}"),
+            (_, [(name, _)]) => format!("{verb} requested: {name}"),
+            _ => format!("{verb} requested: {} {plural}", targets.len()),
         };
-        self.spawn_patch_action(
-            kind,
-            targets,
-            Patch::Merge(argocd_sync_patch(prune)),
-            claim,
-            ok_message,
-            move |name, _, e| format!("{verb} {name} failed: {e}"),
-        );
+        let client = self.cluster.client.clone();
+        let tx = self.tx.clone();
+        let genr = self.generation;
+        tokio::spawn(async move {
+            const MAX_ATTEMPTS: usize = 5;
+            let mut errors = Vec::new();
+            for (name, ns) in targets {
+                let api = kind.api(client.clone(), &ns);
+                for attempt in 1..=MAX_ATTEMPTS {
+                    let obj = match api.get(&name).await {
+                        Ok(o) => o,
+                        Err(e) => {
+                            errors.push(format!("{verb} {name} failed: {e}"));
+                            break;
+                        }
+                    };
+                    let patch = match argocd_sync_patch(&obj, prune, &resources) {
+                        Ok(patch) => Patch::Merge(patch),
+                        Err(reason) => {
+                            errors.push(format!("{verb} {name} failed: {reason}"));
+                            break;
+                        }
+                    };
+                    match api.patch(&name, &PatchParams::default(), &patch).await {
+                        Ok(_) => break,
+                        Err(kube::Error::Api(status))
+                            if status.code == 409 && attempt < MAX_ATTEMPTS =>
+                        {
+                            continue;
+                        }
+                        Err(e) => {
+                            errors.push(format!("{verb} {name} failed: {e}"));
+                            break;
+                        }
+                    }
+                }
+            }
+            let err = !errors.is_empty();
+            let message = if err { errors.join("; ") } else { ok_message };
+            let _ = tx
+                .send(Msg::Flash {
+                    generation: genr,
+                    claim,
+                    message,
+                    err,
+                })
+                .await;
+        });
     }
 
     /// Ask before a pruning sync: it deletes every resource the Application
-    /// manages that is no longer in Git. Gated by `prune` guardrails.
-    pub(super) fn request_argocd_sync_prune(&mut self, targets: Vec<(String, String)>) {
+    /// manages that is no longer in Git (or only the targeted resources in a
+    /// selective sync). Gated by `prune` guardrails.
+    pub(super) fn request_argocd_sync_prune(
+        &mut self,
+        kind: Kind,
+        targets: Vec<(String, String)>,
+        from_argocd: bool,
+        resources: Vec<crate::argocd::ResourceRef>,
+    ) {
         if targets.is_empty() {
             return; // see `do_flux_suspend`
         }
-        let plural = self.kind_plural.clone();
+        let plural = kind.ar.plural.clone();
         let Some(level) = self.guard("prune", &plural, &targets, ConfirmLevel::Plain) else {
             return;
         };
-        let (label, name_hint) = match targets.as_slice() {
-            [(name, ns)] => (
-                format!("Sync {name} in {ns} with prune? Resources no longer in Git are deleted."),
-                name.clone(),
-            ),
-            many => (
+        let (label, name_hint) = if !resources.is_empty()
+            && let [(name, ns)] = targets.as_slice()
+        {
+            let scope = match resources.as_slice() {
+                [one] => one.label(),
+                many => format!("{} resources", many.len()),
+            };
+            (
                 format!(
-                    "Sync {} {plural} with prune? Resources no longer in Git are deleted.",
-                    many.len()
+                    "Sync {scope} in {name} ({ns}) with prune? Targeted resources no longer in Git are deleted."
                 ),
-                many.len().to_string(),
-            ),
+                name.clone(),
+            )
+        } else {
+            match targets.as_slice() {
+                [(name, ns)] => (
+                    format!(
+                        "Sync {name} in {ns} with prune? Resources no longer in Git are deleted."
+                    ),
+                    name.clone(),
+                ),
+                many => (
+                    format!(
+                        "Sync {} {plural} with prune? Resources no longer in Git are deleted.",
+                        many.len()
+                    ),
+                    many.len().to_string(),
+                ),
+            }
         };
         self.begin_guarded(
-            ConfirmAction::ArgocdSyncPrune { targets },
+            ConfirmAction::ArgocdSyncPrune {
+                kind,
+                targets,
+                from_argocd,
+                resources,
+            },
             label,
             level,
             name_hint,
@@ -2656,46 +3023,30 @@ impl App {
         let tx = self.tx.clone();
         let genr = self.generation;
         tokio::spawn(async move {
-            let mut failed = false;
+            let mut errors = Vec::new();
             for (name, ns, job) in jobs {
                 let api: Api<DynamicObject> = Api::namespaced_with(client.clone(), &ns, &job_ar);
                 let job: DynamicObject = match serde_json::from_value(job) {
                     Ok(j) => j,
                     Err(e) => {
-                        failed = true;
-                        let _ = tx
-                            .send(Msg::Flash {
-                                generation: genr,
-                                claim,
-                                message: format!("trigger {name} failed: {e}"),
-                                err: true,
-                            })
-                            .await;
+                        errors.push(format!("trigger {name} failed: {e}"));
                         continue;
                     }
                 };
                 if let Err(e) = api.create(&PostParams::default(), &job).await {
-                    failed = true;
-                    let _ = tx
-                        .send(Msg::Flash {
-                            generation: genr,
-                            claim,
-                            message: format!("trigger {name} failed: {e}"),
-                            err: true,
-                        })
-                        .await;
+                    errors.push(format!("trigger {name} failed: {e}"));
                 }
             }
-            if !failed {
-                let _ = tx
-                    .send(Msg::Flash {
-                        generation: genr,
-                        claim,
-                        message: done_label,
-                        err: false,
-                    })
-                    .await;
-            }
+            let err = !errors.is_empty();
+            let message = if err { errors.join("; ") } else { done_label };
+            let _ = tx
+                .send(Msg::Flash {
+                    generation: genr,
+                    claim,
+                    message,
+                    err,
+                })
+                .await;
         });
     }
 
@@ -3059,13 +3410,21 @@ impl App {
             return;
         };
         let ns = obj.metadata.namespace.clone().unwrap_or_default();
-        self.confirm_label = format!("Roll back {name} in {ns} to revision {revision}?");
-        self.confirm_action = Some(ConfirmAction::HelmRollback {
-            ns,
+        let targets = [(name.clone(), ns.clone())];
+        let Some(level) = self.guard("rollback", "helm", &targets, ConfirmLevel::Plain) else {
+            return;
+        };
+        let label = format!("Roll back {name} in {ns} to revision {revision}?");
+        self.begin_guarded(
+            ConfirmAction::HelmRollback {
+                ns,
+                name: name.clone(),
+                revision: revision.to_string(),
+            },
+            label,
+            level,
             name,
-            revision: revision.to_string(),
-        });
-        self.mode = Mode::Confirm;
+        );
     }
 
     pub(super) fn do_helm_rollback(&mut self, ns: String, name: String, revision: String) {
@@ -3123,7 +3482,10 @@ impl App {
         if targets.is_empty() {
             return;
         }
-        self.confirm_label = if targets.len() == 1 {
+        let Some(level) = self.guard("delete", "helm", &targets, ConfirmLevel::Plain) else {
+            return;
+        };
+        let label = if targets.len() == 1 {
             format!(
                 "Uninstall Helm release {} in {}? This deletes all its resources.",
                 targets[0].0, targets[0].1
@@ -3134,8 +3496,17 @@ impl App {
                 targets.len()
             )
         };
-        self.confirm_action = Some(ConfirmAction::HelmUninstall { targets });
-        self.mode = Mode::Confirm;
+        let name_hint = if targets.len() == 1 {
+            targets[0].0.clone()
+        } else {
+            targets.len().to_string()
+        };
+        self.begin_guarded(
+            ConfirmAction::HelmUninstall { targets },
+            label,
+            level,
+            name_hint,
+        );
     }
 
     pub(super) fn do_helm_uninstall(&mut self, targets: Vec<(String, String)>) {
@@ -3160,34 +3531,40 @@ impl App {
         let tx = self.tx.clone();
         let genr = self.generation;
         tokio::spawn(async move {
-            let mut failed = false;
+            let mut errors = Vec::new();
             for (name, ns) in targets {
                 let mut argv = helm_base.clone();
                 argv.extend(["uninstall".to_string(), name.clone(), "-n".to_string(), ns]);
                 if let Err(e) = runner(argv).await {
-                    failed = true;
-                    let _ = tx
-                        .send(Msg::Flash {
-                            generation: genr,
-                            claim,
-                            message: format!("helm uninstall {name} failed: {e}"),
-                            err: true,
-                        })
-                        .await;
+                    errors.push(format!("helm uninstall {name} failed: {e}"));
                 }
             }
-            if !failed {
-                let _ = tx
-                    .send(Msg::Flash {
-                        generation: genr,
-                        claim,
-                        message: done_label,
-                        err: false,
-                    })
-                    .await;
-            }
+            let err = !errors.is_empty();
+            let message = if err { errors.join("; ") } else { done_label };
+            let _ = tx
+                .send(Msg::Flash {
+                    generation: genr,
+                    claim,
+                    message,
+                    err,
+                })
+                .await;
         });
     }
+}
+
+/// Mint a unique DNS-1123 container name for a `kubectl debug node/<node>`
+/// session so `:debug-clean` only deletes debugger pods sofka created.
+fn node_debug_container_name() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default();
+    format!("sofka-dbg-{pid:x}-{ts:x}-{n:x}")
 }
 
 /// Build the `kubectl port-forward` target string for a resource kind.

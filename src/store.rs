@@ -7,7 +7,7 @@ use std::sync::Arc;
 use kube::core::{DynamicObject, GroupVersionResource};
 
 /// Identity of an asynchronous operation's claim on the shared status bar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StatusClaim(pub(crate) u64);
 
 /// One remote directory read, or why there isn't one. Named because the
@@ -51,6 +51,9 @@ pub struct ArgocdReport {
     pub title: String,
     /// `None` when the read failed, and `findings` then holds the error.
     pub source: Option<Box<DynamicObject>>,
+    /// The resolved Application or ApplicationSet this report describes,
+    /// whether opened directly or via a managed resource's tracking metadata.
+    pub subject: Option<crate::argocd::ArgocdSubject>,
     pub destination: crate::argocd::Destination,
     pub findings: Vec<crate::explain::Finding>,
     /// Kept so an expansion can resolve a managed resource in its own API
@@ -151,6 +154,14 @@ pub enum Msg {
         generation: u64,
         claim: StatusClaim,
         update: crate::app::ns_resources::Update,
+    },
+    /// Fresh API discovery triggered from `:api-resources` (`r`).
+    ApiResourcesRefreshed {
+        epoch: u64,
+        generation: u64,
+        request: u64,
+        claim: StatusClaim,
+        result: Result<Box<crate::k8s::Discovery>, String>,
     },
     XrayData {
         generation: u64,
@@ -341,6 +352,7 @@ pub enum Msg {
         generation: u64,
         claim: StatusClaim,
         copied: bool,
+        osc52: Option<String>,
         success: String,
         failure: String,
     },
@@ -420,12 +432,14 @@ pub enum Msg {
         provider: Box<crate::providers::LogProvider>,
     },
     /// Result of a `:debug-clean` node-debugger cleanup: how many pods were
-    /// deleted and any per-pod failures (`ns/name: reason`).
+    /// deleted, any per-pod failures (`ns/name: reason`), and which tracked
+    /// debugger entries finished cleanly so failed entries stay tracked.
     DebuggersCleaned {
         generation: u64,
         claim: StatusClaim,
         deleted: usize,
         failed: Vec<String>,
+        cleaned: Vec<crate::app::LaunchedNodeDebugger>,
     },
     /// Result of a `:pvc-clean` sweep for leftover PVC-explore helper pods.
     PvcHelpersCleaned {
@@ -491,6 +505,15 @@ pub enum Msg {
     FleetRow {
         generation: u64,
         row: Box<crate::fleet::FleetRow>,
+    },
+    /// A `:dir` manifest file read off-thread for the detail viewer.
+    DirFile {
+        generation: u64,
+        claim: StatusClaim,
+        /// Matched against the browser's current request; older ones drop.
+        request: u64,
+        title: String,
+        result: Result<Vec<String>, String>,
     },
     /// A `:dir` selection rendered for apply (with its diff) or delete.
     DirPlan {

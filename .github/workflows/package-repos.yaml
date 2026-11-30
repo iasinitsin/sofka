@@ -23,9 +23,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: "0.13.8"
+          version: "0.13.10"
           python-version: "3.14"
       - name: Test repository scripts
         run: uv run --locked python -m unittest discover -s scripts -p 'test_package_repos.py'
@@ -52,10 +52,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: "0.13.8"
+          version: "0.13.10"
           python-version: "3.14"
+      - name: Download release packages
+        run: uv run --locked python scripts/package_repos.py download --out "$RUNNER_TEMP/packages"
       - name: Write signing keys
         env:
           PKG_GPG_PRIVATE_KEY: ${{ secrets.PKG_GPG_PRIVATE_KEY }}
@@ -69,8 +71,6 @@ jobs:
           mkdir "$RUNNER_TEMP/keys"
           printf '%s\n' "$PKG_GPG_PRIVATE_KEY" > "$RUNNER_TEMP/keys/gpg.asc"
           printf '%s\n' "$PKG_APK_RSA_PRIVATE_KEY" > "$RUNNER_TEMP/keys/sofka.rsa"
-      - name: Download release packages
-        run: uv run --locked python scripts/package_repos.py download --out "$RUNNER_TEMP/packages"
       - name: Build repositories
         run: uv run --locked python scripts/package_repos.py build --packages "$RUNNER_TEMP/packages" --keys "$RUNNER_TEMP/keys" --out target/package-repos
       - name: Remove signing keys

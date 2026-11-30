@@ -73,8 +73,11 @@ snapshot; offline installation also needs the matching cached archive. Sofka
 prints the cache age because withdrawal information may be stale. Network
 failure does not silently fall back to cached metadata.
 
-Managed packages are installed under
-`$XDG_CONFIG_HOME/sofka/plugins/<id>`, or `~/.config/sofka/plugins/<id>`. Each
+Managed packages are installed under `$SOFKA_CONFIG_DIR/plugins/<id>`,
+`$XDG_CONFIG_HOME/sofka/plugins/<id>`, or `~/.config/sofka/plugins/<id>`. sofka
+also discovers read-only plugin packages under `$XDG_DATA_DIRS/sofka/plugins/<id>`
+in XDG preference order (lower precedence than user packages and inline plugins,
+higher than bundled plugins). Each managed package
 contains a `.sofka-install.json` record with its versions and file hashes. A
 removal moves the package into `sofka/.plugin-trash` before deleting it, and
 the next plugin command empties that directory. Sofka creates that directory
@@ -151,9 +154,9 @@ key = "shift-y"
 name = "yaml-summary"
 command = "kubectl"
 args = ["get", "$RESOURCE", "$NAME", "-n", "$NAMESPACE", "-o", "yaml"]
-scopes = ["pods", "deployments"]   # omit for all resources
-mutating = false          # read-only: still runs under --readonly
-output = "popup"          # captured into a scrollable view (see below)
+scopes = ["pods", "deployments"] # omit for all resources
+mutating = false # read-only: still runs under --readonly
+output = "popup" # captured into a scrollable view (see below)
 
 [[plugins]]
 key = "ctrl-x"
@@ -161,7 +164,7 @@ name = "restart-rollout"
 command = "kubectl"
 args = ["rollout", "restart", "$RESOURCE/$NAME", "-n", "$NAMESPACE"]
 scopes = ["deployments"]
-dangerous = true          # confirm (showing the exact command) first
+dangerous = true # confirm (showing the exact command) first
 ```
 
 - **Placeholders** include `$NAME`, `$NAMESPACE`/`$NS`, `$CONTEXT`, `$CLUSTER`, `$RESOURCE`
@@ -232,15 +235,15 @@ above resources).
 
 ```toml
 [[bookmarks]]
-key = "shift-1"                          # optional
+key = "!" # optional
 name = "Prod API failures"
 resource = "pods"
-context = "prod-eu"                      # optional: switched first
-namespace = "checkout"                   # optional; all/* = all namespaces
-filter = "status!=Running -l app=api"    # optional, same syntax as `/`
-sort = "RESTARTS:desc"                   # optional: COLUMN[:asc|:desc]
-view = "xray"                            # optional: xray | pulse
-layout = "images"                        # optional: a named layout of the resource
+context = "prod-eu" # optional: switched first
+namespace = "checkout" # optional; all/* = all namespaces
+filter = "status!=Running -l app=api" # optional, same syntax as `/`
+sort = "RESTARTS:desc" # optional: COLUMN[:asc|:desc]
+view = "xray" # optional: xray | pulse
+layout = "images" # optional: a named layout of the resource
 ```
 
 `layout` opens the resource in a [named layout](views.md#named-layouts). If the
@@ -265,7 +268,7 @@ sofka switches the optional context once and shows the first view. `Tab` /
 [[workspaces]]
 key = "ctrl-w"
 name = "Checkout ops"
-context = "prod-eu"          # optional: switched once on open
+context = "prod-eu" # optional: switched once on open
 
 [[workspaces.views]]
 name = "API pods"
@@ -290,11 +293,11 @@ switches.
 ```toml
 [[forwards]]
 name = "argocd"
-target = "svc/argocd-server"  # kubectl syntax: pod/…, svc/…, deploy/…
+target = "svc/argocd-server" # kubectl syntax: pod/…, svc/…, deploy/…
 namespace = "argocd"
-ports = "8080:443"            # LOCAL:REMOTE
-autostart = true              # start when sofka connects (default false)
-contexts = ["home"]           # optional: only these contexts
+ports = "8080:443" # LOCAL:REMOTE
+autostart = true # start when sofka connects (default false)
+contexts = ["home"] # optional: only these contexts
 ```
 
 sofka stops every forward on quit instead of orphaning it.

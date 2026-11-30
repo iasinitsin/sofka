@@ -24,11 +24,14 @@ Each rule matches on `contexts`, `namespaces`, `resources`, and `actions` globs
 with `namespaces` still applies to `approve` and `deny`. Rules can set `deny`
 (block the action), `confirmation` (require confirmation), and `max_bulk`
 (a row limit for one action). The gated `actions` are the destructive verbs sofka
-performs directly: `delete`, `force-delete`, `drain`, `approve` and `deny` (CSR
+performs directly: `delete` (including Helm release uninstall, matched against
+`helm`), `force-delete`, `drain`, `approve` and `deny` (CSR
 decisions, matched against `certificatesigningrequests`), `restart`, `rollback` (a
-rollout undo, matched against the workload kind), `shell` (exec),
-`debug`, `node-debug`, `transfer` (a file upload into a pod), `secret-edit`
-(saving values edited in the decoded Secret view), `prune` (an
+rollout undo matched against the workload kind, or a Helm rollback matched
+against `helm`), `shell` (`kubectl exec` and `kubectl attach`),
+`debug`, `node-debug`, `transfer` (a file upload into a pod), `edit` (`kubectl edit`
+on any resource, and decoded Secret editing), `secret-edit`
+(editing a Secret via the decoded Secret view or `kubectl edit`), `prune` (an
 Argo CD Application sync with prune, matched against `applications`), `pvc-explore`
 (creating a helper pod to mount an unmounted PVC, and the `:pvc-clean` sweep
 that deletes them - both matched against `persistentvolumeclaims`), and
@@ -88,7 +91,7 @@ reason = "Confirm the exact pod before shelling into prod."
 [[guardrails]]
 namespaces = ["kube-system"]
 actions = ["delete"]
-max_bulk = 1                     # no bulk deletes in kube-system
+max_bulk = 1 # no bulk deletes in kube-system
 ```
 
 ## Managed-resource mutation warnings
@@ -129,15 +132,21 @@ See [Plugin safety controls](plugin-authoring.md#safety-controls).
 
 ## Node drain
 
-A drain first cordons the node, then checks its pods. It stops for that node
-if an eligible pod has no controller, uses an `emptyDir` volume, or has no UID.
-The error identifies the pod and the reason. No pods on that node are evicted
-when this check fails. The node remains cordoned. Other selected nodes can
-still be processed.
+A drain first cordons the node, then checks its pods. By default it stops if an
+eligible pod has no live controller, uses an `emptyDir` volume, or has no UID;
+the drain options form offers explicit opt-in overrides for unmanaged pods
+(`Force`), `emptyDir` data (`Delete emptyDir data`), DaemonSet blocking
+(`Ignore DaemonSets`, on by default), and PodDisruptionBudget eviction
+(`Disable eviction`). The error identifies the pod and the reason. No pods on
+that node are evicted when this check fails. The node remains cordoned, and a
+multi-node drain stops on the first failing, cancelled, or timed-out node,
+leaving remaining nodes unstarted and reporting completed, incomplete,
+unstarted, and still-cordoned nodes.
 
-Drain uses the eviction API with the listed pod's UID. It does not use direct
-pod deletion if eviction fails. This preserves PodDisruptionBudget checks and
-prevents eviction of a replacement pod with the same name. A pod-specific
-not-found response means the original pod is already gone. Other API errors
-are reported, including an unavailable eviction endpoint. Drain has no override
-for unmanaged pods or `emptyDir` data loss.
+By default, drain uses the eviction API with the listed pod's UID and never
+falls back automatically to direct pod deletion if eviction fails. This
+preserves PodDisruptionBudget checks and prevents eviction of a replacement pod
+with the same name. A pod-specific not-found response means the original pod is
+already gone. Transient API errors (including `408`, `409`, `429`, `5xx`, and
+timeouts) are retried with backoff; permanent API errors are reported,
+including an unavailable eviction endpoint.

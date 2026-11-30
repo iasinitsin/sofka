@@ -1,7 +1,9 @@
 # Configuration
 
-sofka reads one config file under `$XDG_CONFIG_HOME/sofka` (or
-`~/.config/sofka`). Use `config.toml`, `config.yaml`, or `config.yml`.
+sofka reads one config file under `$SOFKA_CONFIG_DIR`, `$XDG_CONFIG_HOME/sofka`,
+or `~/.config/sofka`. Set `SOFKA_CONFIG_DIR` to point directly at sofka's config
+directory without changing `XDG_CONFIG_HOME` for child processes. Use
+`config.toml`, `config.yaml`, or `config.yml`.
 On Windows, Sofka uses `USERPROFILE` for the home directory when `HOME` is unset.
 TOML remains the default. Both formats support the same settings, defaults,
 validation, keybindings, and overrides. `:reload` reads the files again;
@@ -12,8 +14,7 @@ Keep only one config file at each level: base, cluster, and context. If more
 than one supported file exists at a level, sofka reports a conflict. At
 startup, an invalid or conflicting base config uses defaults. A failed base
 reload keeps the previous config. Conflicting or invalid override files are
-skipped with warnings. A type error in the merged overrides uses the base
-config, as with TOML.
+skipped with warnings, keeping earlier layers intact.
 
 Legacy palette keys are automatically moved to `keys.command`, with the
 original file saved with a `.bak` suffix, such as `config.yaml.bak`. If the
@@ -98,8 +99,33 @@ cluster and context overrides, so those keep the last word. The merge rules are
 the same as for [overrides](#per-cluster-and-per-context-overrides): tables
 merge key by key, and arrays like `[[plugins]]` replace the base value by default.
 Use [inline plugin merging](#inline-plugin-merging) to combine plugins by name. An
-invalid drop-in file is skipped with a warning. `:config` lists the drop-in
-files and `:reload` reads them again.
+invalid drop-in file is skipped with a warning. `:config` and `sofka info` list
+the drop-in files and `:reload` reads them again.
+
+### XDG search-path layering
+
+Before loading the user's base config, sofka also scans `conf.d/*.{toml,yaml,yml}`
+under `$XDG_DATA_DIRS/sofka/` and `$XDG_CONFIG_DIRS/sofka/` following the
+[XDG Base Directory Specification](https://specifications.freedesktop.org/basedir-spec/latest/)
+(on Unix, defaulting to `/usr/local/share:/usr/share` and `/etc/xdg` when unset
+or empty; relative entries are ignored). Directories are merged in reverse
+preference order so earlier entries in each variable take precedence over later
+ones, and user config always wins over shared config.
+
+Full merge order, from lowest to highest precedence:
+
+1. `$XDG_DATA_DIRS/sofka/conf.d/*` (reverse preference order, filename order within each directory)
+2. `$XDG_CONFIG_DIRS/sofka/conf.d/*` (reverse preference order, filename order within each directory)
+3. User base config (`config.toml` / `config.yaml` / `config.yml`)
+4. User drop-ins (`conf.d/*`)
+5. Cluster override (`clusters/<cluster>/config.*`)
+6. Context override (`clusters/<cluster>/<context>/config.*`)
+
+This lets Nix devShells, NixOS / nix-darwin profiles, or system packages supply
+repo-scoped or shared plugins and defaults via `$XDG_DATA_DIRS/sofka/conf.d/`
+(or packages under `$XDG_DATA_DIRS/sofka/plugins/`) while preserving personal
+settings in `~/.config/sofka/config.toml`. Loaded XDG drop-in paths appear in
+`sofka info` under **Config sources** and in `:config`.
 
 The [Home Manager module](home-manager.md) can manage generated TOML settings
 or existing TOML and YAML files, including cluster and context overrides.
@@ -158,9 +184,11 @@ no `plugins` field keeps the inherited list, apart from requested removals.
 In replace mode, `plugins = []` clears the inherited inline list. In name mode,
 an empty list adds nothing. Other arrays still use replacement.
 
-The controls work in TOML and YAML, in the base file, `conf.d/`, cluster files,
-and context files. The order stays the same: base, drop-in files in file name
-order, cluster, then context. `:reload` applies the same rules.
+The controls work in TOML and YAML, in XDG search-path drop-ins, the base file,
+user `conf.d/`, cluster files, and context files. The order stays the same:
+`$XDG_DATA_DIRS/sofka/conf.d/`, `$XDG_CONFIG_DIRS/sofka/conf.d/`, base, user
+drop-in files in file name order, cluster, then context. `:reload` applies the
+same rules.
 
 Package and bundled plugins load after inline configuration. These controls do
 not disable those plugins. Removing an inline entry can expose a package or
@@ -242,23 +270,23 @@ namespace.
 ## Base options
 
 ```toml
-default_namespace = "kube-system"  # fallback only: the last namespace picked in a
-                                   # context is remembered across restarts
+default_namespace = "kube-system" # fallback only: the last namespace picked in a
+# context is remembered across restarts
 prefer_context_namespace = false # true gives the kubeconfig namespace priority over history
-default_resource  = "deployments"
-readonly          = false  # true disables every mutating action (delete, edit,
-                           # scale, shell, plugins, …); --readonly/--write win
+default_resource = "deployments"
+readonly = false # true disables every mutating action (delete, edit,
+# scale, shell, plugins, …); --readonly/--write win
 hide_header = false # true hides the header and logo
 compact_mode = false # true starts with a one-line header and no footer
 detail_wrap = false # true starts with document line wrapping enabled
 rbac_rule_list = false # true opens RBAC rules as the per-rule list, not the matrix
-mouse             = false  # default; :mouse switches it for this session
-                           # false keeps the terminal's native mouse behavior
-                           # (text selection) instead of scroll/click/sort
-mouse_scroll_lines = 3     # steps per wheel event in captured views; 1 for one step
+mouse = false # default; :mouse switches it for this session
+# false keeps the terminal's native mouse behavior
+# (text selection) instead of scroll/click/sort
+mouse_scroll_lines = 3 # steps per wheel event in captured views; 1 for one step
 terminal_title = true # false disables terminal title changes
-remember_sort     = true   # save and restore sort choices per resource kind
-                           # false makes sort changes temporary
+remember_sort = true # save and restore sort choices per resource kind
+# false makes sort changes temporary
 update_check = true # false turns off the daily check for a newer release
 save_dir = "~/k8s/saves" # ctrl-s target for logs and documents; default: temp dir
 
@@ -409,16 +437,26 @@ Use `[]` to disable an action. Custom keys use the normal conflict checks.
 # tokyo-night, one-dark, rose-pine, rose-pine-dawn, monokai, flexoki-dark,
 # flexoki-light.
 name = "gruvbox-dark"
-background = true        # fill views with the skin's own background swatch
-                         # (default: false = inherit the terminal background)
+background = true # fill views with the skin's own background swatch
+# (default: false = inherit the terminal background)
+cursor = "tint" # resource table cursor: "bar" (default solid bar)
+# or "tint" (tinted bar that keeps row status colors)
 
-[skin.colors]            # optional per-swatch overrides
+[skin.colors] # optional per-swatch overrides
 red = "#fb4934"
 ```
 
 Every semantic color - row status, severity badges, headers, borders - is derived
 from the active palette, so one skin change lands everywhere at once. `:skin`
 switches live, `:skin gruvbox-dark` applies directly.
+
+By default (`cursor = "bar"`), resource tables use the same solid `lavender`
+cursor bar as pickers and lists. Set `cursor = "tint"` to highlight the
+resource table cursor row with a subtle `base`-to-`lavender` background blend
+and a `lavender` `▌` gutter marker instead, keeping row tints, `STATUS` badges,
+threshold colors, and filter match highlights visible on the cursor row in
+every skin (with or without `background = true`). Marked rows under the cursor
+still use the mark bar, and pickers and lists keep the solid bar.
 
 ## Context badge
 
@@ -428,8 +466,8 @@ context is obvious at a glance. Set it in a
 
 ```toml
 [context_badge]
-label = "prod"   # required
-color = "red"    # optional skin color name
+label = "prod" # required
+color = "red" # optional skin color name
 ```
 
 The badge shows as `[prod]` after the context name in the header and in the
