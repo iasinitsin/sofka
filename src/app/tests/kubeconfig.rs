@@ -180,6 +180,8 @@ async fn refresh_key_saves_rotated_oidc_tokens_to_the_kubeconfig() {
             &path,
         );
         command.env(CHILD, &path);
+        // Token refresh comes first and can outlast the test stall deadline.
+        command.env("SOFKA_TEST_STALL_MS", "10000");
         let output = tokio::time::timeout(Duration::from_secs(30), command.output())
             .await
             .unwrap()
