@@ -78,26 +78,13 @@ impl App {
         action: &str,
         targets: &[(String, String, String)],
     ) -> bool {
-        for g in &self.guardrails {
-            let Some(max) = g.max_bulk else { continue };
-            if !list_matches(&g.contexts, &self.cluster.context)
-                || !list_matches(&g.actions, action)
-            {
-                continue;
-            }
-            let count = targets
-                .iter()
-                .filter(|(plural, _, ns)| {
-                    list_matches(&g.resources, plural)
-                        && (g.namespaces.is_empty() || list_matches(&g.namespaces, ns))
-                })
-                .count();
-            if count > max {
-                self.flash_warn(&format!(
-                    "guardrail: {count} exceeds the max of {max} for {action} — select fewer"
-                ));
-                return false;
-            }
+        if let Some((count, max)) =
+            exceeded_bulk_limit(&self.guardrails, &self.cluster.context, action, targets)
+        {
+            self.flash_warn(&format!(
+                "guardrail: {count} exceeds the max of {max} for {action} — select fewer"
+            ));
+            return false;
         }
         true
     }
@@ -135,19 +122,20 @@ impl App {
         level: ConfirmLevel,
         name_hint: String,
     ) {
-        // The PVC browser is the only full-screen view that launches guarded
-        // actions, so it is the only one the dialog has to return to; every
-        // other guarded action starts (and belongs) at the table.
-        self.confirm_return = if matches!(self.mode, Mode::PvcExplore | Mode::Dir) {
-            self.mode
+        // Full-screen views that launch guarded actions keep their own return
+        // target even when a transient overlay (e.g. `?` help) sits above them;
+        // every other guarded action starts (and belongs) at the table.
+        let host = self.overlay_host_mode();
+        self.confirm_return = if matches!(host, Mode::PvcExplore | Mode::Dir | Mode::Argocd) {
+            host
         } else {
             Mode::Table
         };
         match level {
-            ConfirmLevel::None => self.run_confirm_action(action),
+            ConfirmLevel::None => self.run_confirm_action(action, self.context_epoch),
             ConfirmLevel::Plain => {
                 self.confirm_label = label;
-                self.confirm_action = Some(action);
+                self.arm_confirm(action);
                 self.mode = Mode::Confirm;
             }
             ConfirmLevel::TypeName | ConfirmLevel::TypeContext => {
@@ -158,7 +146,7 @@ impl App {
                 };
                 self.prompt_label = format!("⚠ guardrail — type '{expected}' to confirm:");
                 self.prompt_input.clear();
-                self.prompt_kind = Some(PromptKind::GuardConfirm {
+                self.arm_prompt(PromptKind::GuardConfirm {
                     expected,
                     action: Box::new(action),
                 });
@@ -218,6 +206,36 @@ pub(crate) fn restrictions(
         }
     }
     found
+}
+
+/// Check every `max_bulk` guardrail matching `context` and `action` against
+/// `(plural, name, namespace)` targets, counting only the targets each rule's
+/// `resources` and `namespaces` match. Returns `Some((count, max))` for the
+/// violated rule with the smallest `max_bulk`, or `None` when every rule allows
+/// the selection.
+pub(crate) fn exceeded_bulk_limit(
+    guardrails: &[crate::config::Guardrail],
+    context: &str,
+    action: &str,
+    targets: &[(String, String, String)],
+) -> Option<(usize, usize)> {
+    guardrails
+        .iter()
+        .filter_map(|g| {
+            let max = g.max_bulk?;
+            if !list_matches(&g.contexts, context) || !list_matches(&g.actions, action) {
+                return None;
+            }
+            let count = targets
+                .iter()
+                .filter(|(plural, _, ns)| {
+                    list_matches(&g.resources, plural)
+                        && (g.namespaces.is_empty() || list_matches(&g.namespaces, ns))
+                })
+                .count();
+            (count > max).then_some((count, max))
+        })
+        .min_by_key(|&(_, max)| max)
 }
 
 fn parse_level(s: &str) -> ConfirmLevel {

@@ -56,16 +56,7 @@ impl App {
         if !matches!(key.action, Some(Action::RangeUp | Action::RangeDown)) {
             self.range_selection = None;
         }
-        let before = match self.mode {
-            Mode::Command => self.palette_return,
-            Mode::Help => self.help_return,
-            // Where the overlay will return to: the table, except for a
-            // dialog raised from the PVC browser, which returns there. Getting
-            // this wrong reads as "left the view" and stops a running plugin.
-            Mode::Confirm | Mode::Prompt | Mode::PluginForm => self.overlay_return(),
-            Mode::Filter | Mode::SortPicker | Mode::CopyPicker => Mode::Table,
-            other => other,
-        };
+        let before = self.overlay_host_mode();
         let run = self.plugin_run;
         let input_mode = self.mode;
         let prompt_len = self.prompt_input.len();
@@ -109,61 +100,26 @@ impl App {
         }
         self.check_resource_refresh();
         self.sync_container_history();
-        if self.should_quit || self.mode != Mode::Adjacent {
-            self.cancel_children();
-        }
-        let overlay = matches!(
-            self.mode,
-            Mode::Command
-                | Mode::Help
-                | Mode::Filter
-                | Mode::DocFilter
-                | Mode::LogFilter
-                | Mode::Confirm
-                | Mode::Prompt
-                | Mode::PluginForm
-                | Mode::SortPicker
-                | Mode::CopyPicker
-        );
+        let after = self.overlay_host_mode();
         if matches!(before, Mode::Detail | Mode::Diff)
-            && !matches!(self.mode, Mode::Detail | Mode::Diff)
-            && !overlay
+            && !matches!(after, Mode::Detail | Mode::Diff)
         {
             self.clear_document_source();
         }
-        if self.should_quit || (before == Mode::Rbac && self.mode != Mode::Rbac && !overlay) {
+        if self.should_quit || (before == Mode::Rbac && after != Mode::Rbac) {
             self.cancel_rbac();
         }
-        if self.should_quit || (self.plugin_run == run && self.mode != before && !overlay) {
+        if self.should_quit || (self.plugin_run == run && after != before) {
             self.stop_plugins();
         }
-        // Anything that navigated out of the PVC browser — a palette jump, a
-        // bookmark, a workspace — would otherwise leave it holding a helper
-        // pod and two stale panes. `leave_pvc_explore` is idempotent, so the
-        // `esc` path having already run it costs nothing.
-        if self.pvc.active && self.mode != Mode::PvcExplore && !overlay {
-            self.leave_pvc_explore();
-        }
-        // A palette command that leaves the skin picker abandons its preview;
-        // a palette or help visit that returns to the picker keeps it.
-        if self.skin_preview_origin.is_some() && self.mode != Mode::Skins && !overlay {
-            self.cancel_skin_preview();
-        }
-        // A PVC shell waiting on a dialog can also be walked away from — `:`
-        // is accepted from `Mode::Confirm` and simply abandons the action.
-        // Nothing else will ever run the suspend, so release what it holds.
-        let awaiting = matches!(self.mode, Mode::Confirm | Mode::Prompt) || self.pending.is_some();
-        if self.pvc.shell_pending && !self.pvc.active && !awaiting {
-            if matches!(self.confirm_action, Some(ConfirmAction::PvcShell { .. })) {
-                self.confirm_action = None;
-            }
-            self.after_suspend();
-        }
+        self.reconcile_overlays();
         result
     }
 
     fn handle_key_inner(&mut self, mut key: KeyInput) -> Result<()> {
-        if self.drain_confirmation() && key.action == Some(Action::Quit) {
+        let active_drain_confirm =
+            matches!(self.mode, Mode::Confirm | Mode::Prompt) && self.drain_confirmation();
+        if active_drain_confirm && key.action == Some(Action::Quit) {
             key.action = Some(Action::Back);
         }
         let drain_page = if self.mode == Mode::Drain {
@@ -176,7 +132,7 @@ impl App {
                 }
                 _ => None,
             }
-        } else if self.drain_confirmation() {
+        } else if active_drain_confirm {
             match (key.action, key.code) {
                 (Some(Action::HalfPageDown), _) => Some((true, 2)),
                 (Some(Action::HalfPageUp), _) => Some((false, 2)),
@@ -276,26 +232,6 @@ impl App {
             Mode::PortForwardPicker => self.key_port_forward_picker(key),
             Mode::PluginForm => self.key_plugin_form(key),
         }
-        // An apply preview lives only while its diff is on screen, or under
-        // overlays that eventually return to it (help over the diff, then a
-        // search over help).
-        let mut mode = self.mode;
-        let mut in_preview = false;
-        for _ in 0..4 {
-            mode = match mode {
-                Mode::Diff => {
-                    in_preview = true;
-                    break;
-                }
-                Mode::Command => self.palette_return,
-                Mode::Help => self.help_return,
-                Mode::DocFilter => self.doc_filter_return,
-                _ => break,
-            };
-        }
-        if !in_preview {
-            self.dir.preview = None;
-        }
         Ok(())
     }
 
@@ -351,8 +287,9 @@ impl App {
     pub fn configure_keys(&mut self, cfg: &crate::config::KeysConfig) -> Vec<String> {
         let paths = self
             .config
-            .base_path()
+            .xdg_dropin_paths()
             .into_iter()
+            .chain(self.config.base_path())
             .chain(self.config.dropin_paths())
             .chain(
                 self.config
@@ -397,7 +334,9 @@ impl App {
     }
 
     fn open_help(&mut self) {
-        self.help_return = self.mode;
+        if self.mode != Mode::Help {
+            self.help_return = self.mode;
+        }
         self.help_filter.clear();
         self.help_scroll = 0;
         self.help_find_section = true;
@@ -414,7 +353,7 @@ impl App {
             }
             return;
         }
-        if self.ns_resources_blocks(&key) {
+        if self.ns_resources_blocks(&key) || self.api_resources_blocks(&key) {
             return;
         }
         // A kind-specific built-in leaves its key to user bindings on other
@@ -431,7 +370,21 @@ impl App {
         match (key.action, key.code) {
             (Some(Action::Delete), _) => self.request_delete(false),
             (Some(Action::ForceDelete), _) => self.request_delete(true),
-            (Some(Action::Refresh), _) => self.refresh_namespace_selection(),
+            (Some(Action::Refresh), _) => {
+                if self.api_resources_active() {
+                    self.refresh_api_resources();
+                } else {
+                    self.refresh_namespace_selection();
+                }
+            }
+            (Some(Action::ApiResources), _) => {
+                if !self.try_bookmark_key(key.event())
+                    && !self.try_workspace_key(key.event())
+                    && !self.try_plugin_key(key.event())
+                {
+                    self.open_api_resources();
+                }
+            }
             (Some(Action::Faults), _) if self.faults_supported() => {
                 if !self.try_bookmark_key(key.event())
                     && !self.try_workspace_key(key.event())
@@ -584,6 +537,8 @@ impl App {
                     self.request_helm_rollback();
                 } else if self.kind_plural == crate::rollout::VIEW {
                     self.request_rollout_undo();
+                } else if self.api_resources_active() {
+                    self.refresh_api_resources();
                 } else {
                     self.refresh_namespace_selection();
                 }
@@ -721,17 +676,29 @@ impl App {
         // Dispatch leaves the view the palette was opened from behind,
         // so run the cleanup its own esc path would have done. Help can sit
         // between the palette and that view, so unwrap its return destination.
-        let source = if self.palette_return == Mode::Help {
-            self.help_return
-        } else {
-            self.palette_return
-        };
+        let mut source = self.palette_return;
+        for _ in 0..4 {
+            match source {
+                Mode::Help => source = self.help_return,
+                Mode::DocFilter => source = self.doc_filter_return,
+                _ => break,
+            }
+        }
         match source {
             Mode::Logs => self.stop_log_stream(),
             Mode::Events => self.stop_event_stream(),
             Mode::FluxMenu => {
                 self.action_menu_targets.clear();
                 self.action_menu_objects.clear();
+                self.action_menu_kind = None;
+                self.action_menu_selective.clear();
+                self.action_menu_return = Mode::Table;
+            }
+            Mode::Confirm => {
+                self.clear_confirm_state(true);
+            }
+            Mode::Prompt => {
+                self.clear_prompt_state(true);
             }
             _ => {}
         }
@@ -884,7 +851,9 @@ impl App {
     /// views (detail/diff/events/logs); `palette_return` remembers where it
     /// was opened so esc goes back there.
     pub(super) fn open_palette(&mut self) {
-        self.palette_return = self.mode;
+        if self.mode != Mode::Command {
+            self.palette_return = self.mode;
+        }
         self.mode = Mode::Command;
         self.command.clear();
         self.spawn_namespace_fetch();
@@ -896,6 +865,10 @@ impl App {
     fn focus_action_row(&mut self, action: PaletteAction) -> bool {
         if action.acts_on_row() && self.ns_resources_active() {
             self.flash_warn("ns-resources lists kinds: ⏎ opens one, r counts again");
+            return false;
+        }
+        if action.acts_on_row() && self.api_resources_active() {
+            self.flash_warn("api-resources lists kinds: ⏎ opens one, r refreshes discovery");
             return false;
         }
         if action.acts_on_row() {
@@ -961,6 +934,7 @@ impl App {
             PaletteAction::Helm => self.open_helm_releases(),
             PaletteAction::Workloads => self.open_workloads(None),
             PaletteAction::NsResources => self.open_ns_resources(None),
+            PaletteAction::ApiResources => self.open_api_resources(),
             PaletteAction::Notify => self.toggle_notify(""),
             PaletteAction::Reload => self.reload_config(),
             PaletteAction::Layout => self.open_layout_picker(),
@@ -1645,9 +1619,10 @@ impl App {
         match (key.action, key.code) {
             // k9s: `s` toggles autoscroll/follow (we also accept `f`).
             (Some(Action::Follow), _) => {
-                self.logs.follow = !self.logs.follow;
                 if self.logs.follow {
-                    self.trim_log_buffer();
+                    self.logs.follow = false;
+                } else {
+                    self.resume_log_follow();
                 }
                 self.flash = format!(
                     "autoscroll: {}",
@@ -1692,7 +1667,7 @@ impl App {
                     format!("lookback: s/m/h/d/w or tail (current: {current})")
                 };
                 self.prompt_input.clear();
-                self.prompt_kind = Some(PromptKind::LogLookback);
+                self.arm_prompt(PromptKind::LogLookback);
                 self.mode = Mode::Prompt;
                 return;
             }
@@ -1746,13 +1721,12 @@ impl App {
             }
             _ => {}
         }
-        // Navigation. Any manual upward/relative move drops autoscroll and
-        // freezes the view; jumping to the bottom (G/End) re-arms it, like
-        // k9s. Scroll is clamped in display-row units (`viewport_rows`) so a
-        // wrapped buffer doesn't jump to a stale line index when paused.
+        // Navigation. Moving up or stopping above the bottom drops autoscroll
+        // and freezes the view; reaching the bottom (or jumping there with
+        // G/End) re-arms it, and scrolling down while already at the bottom
+        // keeps it on. Scroll is clamped in display-row units (`viewport_rows`)
+        // so a wrapped buffer doesn't jump to a stale line index when paused.
         let page = self.logs.viewport_h.max(1);
-        // Deepest useful offset: last full page pinned to the viewport bottom.
-        let max = self.logs.viewport_rows.saturating_sub(self.logs.viewport_h);
         let cur = self.logs.view.scroll;
         match (key.action, key.code) {
             (Some(Action::Back), _) | (Some(Action::Close), _) => {
@@ -1762,17 +1736,28 @@ impl App {
                     self.restore_selection();
                 }
             }
-            (Some(Action::Down), _) => {
-                self.logs.follow = false;
-                self.logs.view.scroll = cur.saturating_add(1).min(max);
+            (Some(a @ (Action::Down | Action::PageDown | Action::HalfPageDown)), _) => {
+                // Refresh from the current buffer so lines appended since the
+                // last draw extend the bottom before deciding whether follow
+                // should resume and trim.
+                let max = self.log_max_scroll();
+                if self.logs.follow {
+                    self.logs.view.scroll = max;
+                } else {
+                    let step = match a {
+                        Action::Down => 1,
+                        _ => a.page_size(page),
+                    };
+                    let next = cur.saturating_add(step).min(max);
+                    self.logs.view.scroll = next;
+                    if next >= max {
+                        self.resume_log_follow();
+                    }
+                }
             }
             (Some(Action::Up), _) => {
                 self.logs.follow = false;
                 self.logs.view.scroll = cur.saturating_sub(1);
-            }
-            (Some(a @ (Action::PageDown | Action::HalfPageDown)), _) => {
-                self.logs.follow = false;
-                self.logs.view.scroll = cur.saturating_add(a.page_size(page)).min(max);
             }
             (Some(a @ (Action::PageUp | Action::HalfPageUp)), _) => {
                 self.logs.follow = false;
@@ -1790,11 +1775,25 @@ impl App {
             }
             (Some(Action::Last), _) => {
                 // Resume autoscroll; the next draw anchors to the bottom.
-                self.logs.follow = true;
-                self.trim_log_buffer();
+                self.resume_log_follow();
             }
             _ => {}
         }
+    }
+
+    fn log_max_scroll(&mut self) -> usize {
+        let total_rows = self
+            .logs
+            .refresh_index(self.logs.last_wrap_width)
+            .total_rows();
+        self.logs.viewport_rows = total_rows;
+        total_rows.saturating_sub(self.logs.viewport_h)
+    }
+
+    fn resume_log_follow(&mut self) {
+        self.logs.follow = true;
+        self.trim_log_buffer();
+        self.logs.view.scroll = self.log_max_scroll();
     }
 
     pub(super) fn key_log_filter(&mut self, key: KeyInput) {

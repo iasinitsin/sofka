@@ -159,6 +159,9 @@ impl App {
             None if ns_resources::NAMES.contains(&input.trim().to_lowercase().as_str()) => {
                 self.open_ns_resources(ns);
             }
+            None if api_resources::NAMES.contains(&input.trim().to_lowercase().as_str()) => {
+                self.open_api_resources();
+            }
             None => {
                 let retry = rediscovery::Retry::Kind {
                     input: input.to_string(),
@@ -303,11 +306,15 @@ impl App {
     /// root switch; navigating with `[`/`]` bypasses this so hopping through
     /// history doesn't rewrite it. A new entry truncates the forward tail.
     pub(super) fn record_history(&mut self) {
-        if self.kind.is_none() {
+        let Some(kind) = self.kind.as_ref() else {
             return;
-        }
+        };
         let entry = ViewEntry {
             kind_plural: self.kind_plural.clone(),
+            kind_group: kind.ar.group.clone(),
+            kind_version: kind.ar.version.clone(),
+            kind_name: kind.ar.kind.clone(),
+            synthetic_api_resources: self.api_resources_active(),
             namespace: self.namespace.clone(),
             filter: self.filter.clone(),
             layout: self.active_layout().map(str::to_string),
@@ -377,7 +384,41 @@ impl App {
             self.start_watch();
             return;
         }
-        let Some(kind) = self.cluster.resolve(&entry.kind_plural) else {
+        if entry.synthetic_api_resources {
+            self.namespace = entry.namespace;
+            self.set_api_resources_root();
+            self.filter = entry.filter;
+            self.start_watch();
+            self.flash = format!(
+                "history {}/{}: api-resources",
+                self.history_pos + 1,
+                self.history.len()
+            );
+            self.flash_err = false;
+            return;
+        }
+        let resolved = self
+            .cluster
+            .discovered_resources()
+            .iter()
+            .find(|r| {
+                r.kind.ar.group == entry.kind_group
+                    && r.kind.ar.version == entry.kind_version
+                    && r.kind.ar.plural.eq_ignore_ascii_case(&entry.kind_plural)
+                    && r.kind.ar.kind == entry.kind_name
+            })
+            .map(|r| r.kind.clone())
+            .or_else(|| {
+                if entry.kind_group.is_empty() {
+                    self.cluster.resolve(&entry.kind_plural)
+                } else {
+                    let qualified = format!("{}.{}", entry.kind_plural, entry.kind_group);
+                    self.cluster
+                        .resolve(&qualified)
+                        .or_else(|| self.cluster.resolve(&entry.kind_plural))
+                }
+            });
+        let Some(kind) = resolved else {
             self.flash_warn(&format!("cannot resolve '{}' anymore", entry.kind_plural));
             return;
         };
@@ -582,6 +623,8 @@ impl App {
             self.start_workload_watches(watch_labels, watch_fields);
         } else if self.ns_resources_active() {
             self.start_ns_resources();
+        } else if self.api_resources_active() {
+            self.start_api_resources();
         } else {
             self.start_namespace_watches(&kind, watch_labels, watch_fields);
         }
@@ -1174,20 +1217,28 @@ impl App {
     }
 
     fn handle_msg_unrestored(&mut self, msg: Msg) -> MessageSelection {
+        let matches_container_pod = |key: &str| {
+            self.container_pod.as_ref().is_some_and(|(ns, pod)| {
+                key == format!("{ns}/{pod}") || key == format!("pods/{ns}/{pod}")
+            })
+        };
         let refresh_containers = match &msg {
             Msg::Applied {
                 generation, key, ..
             }
             | Msg::Deleted { generation, key } => {
-                *generation == self.generation
-                    && self
-                        .container_pod
-                        .as_ref()
-                        .is_some_and(|(ns, pod)| key == &format!("{ns}/{pod}"))
+                *generation == self.generation && matches_container_pod(key)
             }
             Msg::Reset { generation } | Msg::Synced { generation } => {
                 *generation == self.generation
             }
+            Msg::NamespaceWatch {
+                generation, event, ..
+            } if *generation == self.generation => match event.as_ref() {
+                Msg::Applied { key, .. } | Msg::Deleted { key, .. } => matches_container_pod(key),
+                Msg::Reset { .. } | Msg::Synced { .. } => true,
+                _ => false,
+            },
             _ => false,
         };
         let selection = self.handle_msg_inner(msg);
@@ -1195,21 +1246,7 @@ impl App {
             self.sync_container_picker();
         }
         self.check_resource_refresh();
-        if self.mode != Mode::Adjacent {
-            self.cancel_children();
-        }
-        let overlay = matches!(
-            self.mode,
-            Mode::PvcExplore
-                | Mode::Command
-                | Mode::Help
-                | Mode::Filter
-                | Mode::Confirm
-                | Mode::Prompt
-        );
-        if self.pvc.active && !overlay {
-            self.leave_pvc_explore();
-        }
+        self.reconcile_overlays();
         selection
     }
 
@@ -1233,14 +1270,19 @@ impl App {
     }
 
     fn handle_msg_inner(&mut self, msg: Msg) -> MessageSelection {
-        let preserve_selection = matches!(
-            &msg,
+        let preserve_selection = match &msg {
             Msg::Applied { generation, .. }
-                | Msg::Deleted { generation, .. }
-                | Msg::Reset { generation }
-                | Msg::Synced { generation }
-                if *generation == self.generation
-        );
+            | Msg::Deleted { generation, .. }
+            | Msg::Reset { generation }
+            | Msg::Synced { generation } => *generation == self.generation,
+            Msg::NamespaceWatch {
+                generation, event, ..
+            } if *generation == self.generation => matches!(
+                event.as_ref(),
+                Msg::Applied { .. } | Msg::Deleted { .. } | Msg::Reset { .. } | Msg::Synced { .. }
+            ),
+            _ => false,
+        };
         match msg {
             Msg::NamespacePattern {
                 generation,
@@ -1327,6 +1369,15 @@ impl App {
                 claim,
                 update,
             } if generation == self.generation => self.receive_ns_resources(claim, update),
+            Msg::ApiResourcesRefreshed {
+                epoch,
+                generation,
+                request,
+                claim,
+                result,
+            } if epoch == self.context_epoch && request == self.api_resources_request => {
+                self.receive_api_resources_refresh(generation, claim, result);
+            }
             Msg::Deleted { generation, key } if generation == self.generation => {
                 self.delete_watched(None, &key);
             }
@@ -1388,6 +1439,9 @@ impl App {
                 err,
             } if generation == self.generation => {
                 self.set_claimed_status(claim, message, err);
+                if self.argocd_refresh_claims.remove(&claim) && !err && self.argocd_view_active() {
+                    self.refresh_argocd_quiet();
+                }
             }
             Msg::Flash {
                 message, err: true, ..
@@ -1398,7 +1452,9 @@ impl App {
                 self.last_error = Some(error.clone());
                 self.borrow_status(format!("internal error: {error}"), true);
             }
-            Msg::Notify { epoch, id, text } if epoch == self.notify_epoch => {
+            Msg::Notify { epoch, id, text }
+                if epoch == self.notify_epoch && self.notify_tasks.contains_key(&id) =>
+            {
                 let text = match self.notify_notes.get(&id) {
                     Some(note) => format!("{note} - {text}"),
                     None => text,
@@ -1524,6 +1580,15 @@ impl App {
                 crate::log_warn!("table.error", kind = self.kind_plural, error = error);
                 self.last_error = Some(error.clone());
                 self.borrow_status(error, true);
+            }
+            Msg::DirFile {
+                generation,
+                claim,
+                request,
+                title,
+                result,
+            } if generation == self.generation => {
+                self.finish_dir_file(claim, request, title, result)
             }
             Msg::DirPlan {
                 generation,
@@ -1822,24 +1887,31 @@ impl App {
                 claim,
                 deleted,
                 failed,
-            } if generation == self.generation => {
-                if failed.is_empty() {
-                    self.set_claimed_status(
-                        claim,
-                        format!("removed {deleted} node debugger pod(s)"),
-                        false,
-                    );
-                } else {
-                    let shown: Vec<&str> = failed.iter().take(3).map(String::as_str).collect();
-                    self.set_claimed_status(
-                        claim,
-                        format!(
-                            "debug-clean: removed {deleted}, {} failed — {}",
-                            failed.len(),
-                            shown.join("; ")
-                        ),
-                        true,
-                    );
+                cleaned,
+            } => {
+                if !cleaned.is_empty() {
+                    self.launched_node_debuggers
+                        .retain(|entry| !cleaned.contains(entry));
+                }
+                if generation == self.generation {
+                    if failed.is_empty() {
+                        self.set_claimed_status(
+                            claim,
+                            format!("removed {deleted} node debugger pod(s)"),
+                            false,
+                        );
+                    } else {
+                        let shown: Vec<&str> = failed.iter().take(3).map(String::as_str).collect();
+                        self.set_claimed_status(
+                            claim,
+                            format!(
+                                "debug-clean: removed {deleted}, {} failed — {}",
+                                failed.len(),
+                                shown.join("; ")
+                            ),
+                            true,
+                        );
+                    }
                 }
             }
             Msg::Bundle {
@@ -2170,10 +2242,14 @@ impl App {
                 generation,
                 claim,
                 copied,
+                osc52,
                 success,
                 failure,
             } if generation == self.generation => {
                 if copied {
+                    if let Some(seq) = osc52 {
+                        self.pending_osc52 = Some(seq);
+                    }
                     self.set_claimed_status(claim, success, false);
                 } else {
                     self.set_claimed_status(claim, failure, true);
@@ -2246,6 +2322,7 @@ impl App {
                     // The live connection is unaffected; only the name moves.
                     if self.cluster.context == old {
                         self.cluster.context = new.clone();
+                        self.cluster.rename_cli_context(&old, &new);
                         if let Some(recents) = self.recent_namespaces.remove(&old) {
                             self.recent_namespaces.insert(new.clone(), recents);
                         }

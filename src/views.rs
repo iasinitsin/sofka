@@ -206,7 +206,28 @@ pub const BUILTIN_DRILLS: &[&str] = &[
     "helmreleases",
     "rollouthistory",
     "ns-resources",
+    "api-resources",
 ];
+
+/// The API group that owns a built-in drill plural, or `None` when `plural`
+/// has no built-in drill. Keep in step with [`BUILTIN_DRILLS`] and the `enter`
+/// match in `src/app/navigation.rs`.
+fn builtin_drill_group(plural: &str) -> Option<&'static str> {
+    match plural {
+        "namespaces" | "nodes" | "services" | "pods" | "helm" | "helmhistory" | "ns-resources"
+        | "api-resources" => Some(""),
+        "deployments" | "statefulsets" | "daemonsets" | "replicasets" | "rollouthistory" => {
+            Some("apps")
+        }
+        "jobs" | "cronjobs" => Some("batch"),
+        "roles" | "clusterroles" | "rolebindings" | "clusterrolebindings" => {
+            Some("rbac.authorization.k8s.io")
+        }
+        "customresourcedefinitions" => Some("apiextensions.k8s.io"),
+        "helmreleases" => Some("helm.toolkit.fluxcd.io"),
+        _ => None,
+    }
+}
 
 /// The plural a view key names: the last segment of `apiVersion/plural`,
 /// `group/plural`, or a bare plural, without any `:layout` or `@namespace`
@@ -643,25 +664,21 @@ pub fn compile(
                     .map_or(key.as_str(), |(resource, _)| resource)
                     .to_lowercase();
                 let plural = key_plural(&key_lc);
-                let rbac_plural = matches!(
-                    plural,
-                    "roles" | "clusterroles" | "rolebindings" | "clusterrolebindings"
-                );
-                let rbac_group = key_lc
-                    .split_once('/')
-                    .is_none_or(|(group, _)| group == "rbac.authorization.k8s.io");
-                // `ns-resources` is a synthetic core view (`v1`); a custom
-                // resource sharing its plural is configured by its group.
-                let synthetic = plural != "ns-resources"
-                    || key_lc
-                        .split_once('/')
-                        .is_none_or(|(prefix, _)| prefix == "v1");
-                if BUILTIN_DRILLS.contains(&plural) && (!rbac_plural || rbac_group) && synthetic {
-                    warnings.push(format!(
-                        "views.\"{key}\": drill is ignored — `enter` on {plural} has a \
-                     built-in drill-down that config doesn't replace"
-                    ));
-                    return None;
+                if let Some(builtin_group) = builtin_drill_group(plural) {
+                    let matches_builtin = key_lc.split_once('/').is_none_or(|(prefix, _)| {
+                        if builtin_group.is_empty() {
+                            prefix == "v1"
+                        } else {
+                            prefix == builtin_group
+                        }
+                    });
+                    if matches_builtin {
+                        warnings.push(format!(
+                            "views.\"{key}\": drill is ignored — `enter` on {plural} has a \
+                         built-in drill-down that config doesn't replace"
+                        ));
+                        return None;
+                    }
                 }
                 let kind = d.kind.trim();
                 if kind.is_empty() {
@@ -1354,11 +1371,12 @@ pub fn sort_value(obj: &DynamicObject, col: &UserColumn, now: i64) -> SortValue 
 fn number_of(v: &Value) -> Option<f64> {
     v.as_f64()
         .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        .filter(|n| n.is_finite())
 }
 
 fn quantity_of(v: &Value) -> Option<f64> {
     match v {
-        Value::Number(n) => n.as_f64(),
+        Value::Number(n) => n.as_f64().filter(|n| n.is_finite()),
         Value::String(s) => parse_quantity(s),
         _ => None,
     }
@@ -1368,6 +1386,9 @@ fn quantity_of(v: &Value) -> Option<f64> {
 /// 2000) into its base-unit value.
 pub fn parse_quantity(s: &str) -> Option<f64> {
     let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
     // Two-char binary suffixes must be tried before the one-char decimal ones
     // (`1Gi` would otherwise strip a bogus trailing `i`).
     const SUFFIXES: &[(&str, f64)] = &[
@@ -1389,10 +1410,18 @@ pub fn parse_quantity(s: &str) -> Option<f64> {
     ];
     for (suf, mult) in SUFFIXES {
         if let Some(num) = s.strip_suffix(suf) {
-            return num.trim().parse::<f64>().ok().map(|n| n * mult);
+            if num.ends_with(char::is_whitespace) || num.contains(['e', 'E']) {
+                return None;
+            }
+            return num
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .map(|n| n * mult)
+                .filter(|n| n.is_finite());
         }
     }
-    s.parse::<f64>().ok()
+    s.parse::<f64>().ok().filter(|n| n.is_finite())
 }
 
 /// Build a view from CRD printer columns for resources without a user view.
@@ -2336,6 +2365,19 @@ mod tests {
     }
 
     #[test]
+    fn api_resources_drill_is_builtin_only_for_the_synthetic_view() {
+        let ignored = |key: &str| {
+            let (_, warnings) = compile_toml(&format!(
+                "[views.\"{key}\"]\ndrill = {{ kind = \"secrets\" }}\n"
+            ));
+            warnings.iter().any(|w| w.contains("drill is ignored"))
+        };
+        assert!(ignored("api-resources"));
+        assert!(ignored("v1/api-resources"));
+        assert!(!ignored("example.com/api-resources"));
+    }
+
+    #[test]
     fn lookup_prefers_most_specific_key() {
         let ar = ApiResource {
             group: "cert-manager.io".into(),
@@ -2572,6 +2614,54 @@ mod tests {
                 assert_eq!(views[&key].drill.is_some(), custom, "{key}");
                 assert_eq!(warnings.is_empty(), custom, "{key}: {warnings:?}");
             }
+        }
+    }
+
+    #[test]
+    fn builtin_drills_leave_other_api_groups_configurable() {
+        for plural in BUILTIN_DRILLS {
+            assert!(
+                builtin_drill_group(plural).is_some(),
+                "BUILTIN_DRILLS entry {plural} missing from builtin_drill_group"
+            );
+        }
+
+        for key in [
+            "serving.knative.dev/services",
+            "serving.knative.dev/v1/services",
+            "ray.io/jobs",
+            "ray.io/v1/jobs",
+            "other.example.io/helmreleases",
+            "other.example.io/v2/helmreleases",
+            "custom.example.io/deployments",
+            "custom.example.io/v1/deployments",
+        ] {
+            let (views, warnings) =
+                compile_toml(&format!("[views.\"{key}\"]\ndrill = {{ kind = \"pods\" }}"));
+            assert!(
+                views[key].drill.is_some(),
+                "{key} should keep configured drill"
+            );
+            assert!(warnings.is_empty(), "{key}: {warnings:?}");
+        }
+
+        for key in [
+            "v1/services",
+            "services",
+            "batch/jobs",
+            "batch/v1/jobs",
+            "helm.toolkit.fluxcd.io/helmreleases",
+            "helm.toolkit.fluxcd.io/v2/helmreleases",
+            "apps/deployments",
+            "apps/v1/deployments",
+        ] {
+            let (views, warnings) =
+                compile_toml(&format!("[views.\"{key}\"]\ndrill = {{ kind = \"pods\" }}"));
+            assert_eq!(
+                views[key].drill, None,
+                "{key} should ignore configured drill"
+            );
+            assert_eq!(warnings.len(), 1, "{key}: {warnings:?}");
         }
     }
 
@@ -2977,6 +3067,18 @@ mod tests {
         let nanos = parse_quantity("100n").unwrap();
         assert!((nanos - 1e-7).abs() < 1e-12);
         assert_eq!(parse_quantity("nope"), None);
+    }
+
+    #[test]
+    fn number_and_quantity_reject_non_finite_and_malformed_values() {
+        for bad in [
+            "NaN", "nan", "inf", "-inf", "infinity", "NaNKi", "infm", "1e309", "1e308Ki", "500 m",
+            "1e3Ki", "",
+        ] {
+            assert_eq!(parse_quantity(bad), None, "parse_quantity({bad:?})");
+            assert_eq!(number_of(&json!(bad)), None, "number_of({bad:?})");
+        }
+        assert_eq!(number_of(&json!("42.5")), Some(42.5));
     }
 
     fn num(sv: SortValue) -> f64 {

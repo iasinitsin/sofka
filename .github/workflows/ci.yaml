@@ -1,9 +1,10 @@
 name: CI
 
 # PRs only. Pushes to main run only nix-cache.yaml. Home Manager tests run here.
-# The platforms job compiles all targets on Windows and runs the tests on macOS.
-# The release workflow builds Nix packages for all four platforms and updates
-# the Cachix cache. Package build failures can still first appear at release.
+# The platforms job runs the test suite on macOS and Windows.
+# The release workflow builds Nix packages for Linux and Apple Silicon macOS
+# and updates the Cachix cache. Package build failures can still first appear
+# at release.
 on:
   pull_request:
 
@@ -64,7 +65,7 @@ jobs:
           - os: macos-latest
             run: cargo test --locked
           - os: windows-latest
-            run: cargo check --locked --all-targets
+            run: cargo test --locked
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -101,7 +102,7 @@ jobs:
           workspaces: . -> target/llvm-cov-target
 
       - name: Install coverage tool
-        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-llvm-cov@0.9.1
 

@@ -1,6 +1,7 @@
-//! User configuration in TOML or YAML under `$XDG_CONFIG_HOME/sofka`
-//! (falling back to `~/.config/sofka`), with optional
-//! per-cluster / per-context overrides, k9s-style:
+//! User configuration in TOML or YAML under `$SOFKA_CONFIG_DIR`,
+//! `$XDG_CONFIG_HOME/sofka`, or `~/.config/sofka`, layered over drop-ins in
+//! `$XDG_DATA_DIRS/sofka/conf.d` and `$XDG_CONFIG_DIRS/sofka/conf.d`, with
+//! optional per-cluster / per-context overrides, k9s-style:
 //!
 //! ```text
 //! sofka/
@@ -153,6 +154,22 @@ pub struct Config {
     /// Structured application logging — see [`LoggingConfig`].
     pub logging: LoggingConfig,
     pub journal: JournalConfig,
+}
+
+impl Config {
+    /// Non-fatal validation warnings for the declarative sections of this config.
+    pub fn validation_warnings(&self) -> Vec<String> {
+        plugin_warnings(&self.plugins)
+            .into_iter()
+            .chain(bookmark_warnings(&self.bookmarks))
+            .chain(workspace_warnings(&self.workspaces))
+            .chain(guardrail_warnings(&self.guardrails))
+            .chain(forward_warnings(&self.forwards))
+            .chain(notify_warnings(&self.notify))
+            .chain(pvc_explore_warnings(&self.pvc_explore))
+            .chain(logs_warnings(&self.logs))
+            .collect()
+    }
 }
 
 /// Additional label sources for the node ROLES column.
@@ -322,13 +339,15 @@ pub fn forward_warnings(forwards: &[Forward]) -> Vec<String> {
         if f.target.trim().is_empty() {
             warnings.push(format!("forwards.{label}: empty target"));
         }
-        if f.ports.trim().is_empty()
-            || !f
-                .ports
-                .split(':')
-                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
-            || f.ports.split(':').count() > 2
-        {
+        let parts: Vec<&str> = f.ports.split(':').collect();
+        let valid_ports = !f.ports.is_empty()
+            && parts.len() <= 2
+            && parts.iter().all(|p| {
+                !p.is_empty()
+                    && p.bytes().all(|b| b.is_ascii_digit())
+                    && p.parse::<u16>().is_ok_and(|port| port >= 1)
+            });
+        if !valid_ports {
             warnings.push(format!(
                 "forwards.{label}: ports '{}' is not LOCAL:REMOTE (e.g. 8080:80)",
                 f.ports
@@ -1091,6 +1110,7 @@ pub struct ViewColumnConfig {
 /// [skin]
 /// name = "gruvbox"
 /// background = true       # paint the skin's background (default: false)
+/// cursor = "tint"         # "bar" (default) or "tint" (keep row status colors)
 ///
 /// [skin.colors]
 /// red   = "#fb4934"
@@ -1104,6 +1124,9 @@ pub struct Skin {
     /// Fill views with the skin's `base` background swatch (default: false,
     /// i.e. transparent — inherit the terminal background).
     pub background: bool,
+    /// Resource table cursor style: `"bar"` (default solid lavender bar) or
+    /// `"tint"` (lavender-tinted background that keeps row status colors).
+    pub cursor: Option<String>,
 }
 
 /// A badge shown next to the context name in the header and on the context's
@@ -1266,7 +1289,7 @@ pub struct Plugin {
 ///
 /// ```toml
 /// [[bookmarks]]
-/// key = "shift-1"
+/// key = "!"
 /// name = "Prod API failures"
 /// resource = "pods"
 /// context = "prod-eu"          # optional: switch context first
@@ -1402,9 +1425,10 @@ pub fn workspace_warnings(workspaces: &[Workspace]) -> Vec<String> {
 
 /// A declarative safety policy: match dangerous actions by context, namespace,
 /// resource, and action, then require extra confirmation, deny them, or cap a
-/// bulk selection. Gates `delete`, `force-delete`, `drain`, `restart`,
-/// `shell`, `debug`, `node-debug`, `transfer`, `prune`, `pvc-explore`, and
-/// `pvc-upload` today. Empty match lists mean "any"; glob `*` supported.
+/// bulk selection. Gates `delete`, `force-delete`, `drain`, `approve`, `deny`,
+/// `restart`, `rollback`, `shell`, `debug`, `node-debug`, `transfer`, `edit`,
+/// `secret-edit`, `prune`, `pvc-explore`, `pvc-upload`, `apply`, and
+/// `plugin:<name>`. Empty match lists mean "any"; glob `*` supported.
 ///
 /// ```toml
 /// [[guardrails]]
@@ -1432,10 +1456,11 @@ pub struct Guardrail {
     pub namespaces: Vec<String>,
     /// Resource plurals/kinds this applies to (globs). Empty = any.
     pub resources: Vec<String>,
-    /// Actions this applies to: `delete`, `force-delete`, `drain`, `restart`,
-    /// `shell`, `debug`, `node-debug`, `transfer`, `prune` (an Argo CD
-    /// Application sync with prune), `pvc-explore` (creating or sweeping a
-    /// PVC-explore helper pod), `pvc-upload`. Empty = any.
+    /// Actions this applies to: `delete`, `force-delete`, `drain`, `approve`,
+    /// `deny`, `restart`, `rollback`, `shell`, `debug`, `node-debug`,
+    /// `transfer`, `edit`, `secret-edit`, `prune` (an Argo CD Application sync
+    /// with prune), `pvc-explore` (creating or sweeping a PVC-explore helper
+    /// pod), `pvc-upload`, `apply`, or `plugin:<name>`. Empty = any.
     pub actions: Vec<String>,
     /// Block the action outright.
     pub deny: bool,
@@ -1473,24 +1498,30 @@ pub fn mouse_scroll_lines(value: Option<u16>, warnings: &mut Vec<String>) -> u16
 }
 
 /// Resolves `save_dir`: unset or blank means the temp directory, and a
-/// leading `~` expands to `$HOME`.
+/// leading `~` expands to `$HOME` (or `%USERPROFILE%` on Windows).
 pub fn save_dir(value: Option<&str>) -> Result<PathBuf, String> {
-    expand_save_dir(value, std::env::var("HOME").ok().as_deref())
+    expand_save_dir(value, home_dir().as_deref())
 }
 
-fn expand_save_dir(value: Option<&str>, home: Option<&str>) -> Result<PathBuf, String> {
+fn expand_save_dir(value: Option<&str>, home: Option<&std::ffi::OsStr>) -> Result<PathBuf, String> {
     let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
         return Ok(std::env::temp_dir());
     };
     let rest = match value.strip_prefix('~') {
         Some("") => "",
-        Some(rest) if rest.starts_with('/') => &rest[1..],
+        Some(rest) if rest.starts_with('/') || rest.starts_with('\\') => {
+            rest.trim_start_matches(['/', '\\'])
+        }
         _ => return Ok(PathBuf::from(value)),
     };
     let home = home
         .filter(|h| !h.is_empty())
         .ok_or_else(|| format!("save_dir {value}: HOME is not set"))?;
-    Ok(PathBuf::from(home).join(rest))
+    let mut path = PathBuf::from(home);
+    if !rest.is_empty() {
+        path.push(rest);
+    }
+    Ok(path)
 }
 
 /// Validation warnings for guardrails: an unknown `confirmation` mode.
@@ -1647,8 +1678,12 @@ pub struct ConfigLoader {
     /// Base settings as a shared table (`None` when missing or invalid).
     base: Option<toml::Value>,
     base_file: Option<PathBuf>,
-    /// The `sofka` directory that contains the base config and `clusters/`.
+    /// The `sofka` directory that contains the base config, `conf.d/`, and `clusters/`.
     dir: Option<PathBuf>,
+    /// `<dir>/sofka` directories from `XDG_CONFIG_DIRS` in preference order (highest first).
+    xdg_config_dirs: Vec<PathBuf>,
+    /// `<dir>/sofka` directories from `XDG_DATA_DIRS` in preference order (highest first).
+    xdg_data_dirs: Vec<PathBuf>,
 }
 
 impl ConfigLoader {
@@ -1657,10 +1692,14 @@ impl ConfigLoader {
     /// errors are also returned so the TUI can keep showing them (`:config`).
     pub fn load() -> (Self, Vec<String>) {
         let dir = config_dir();
+        let xdg_config_dirs = xdg_config_dirs();
+        let xdg_data_dirs = xdg_data_dirs();
         let empty = Self {
             base: None,
             base_file: None,
             dir: dir.clone(),
+            xdg_config_dirs: xdg_config_dirs.clone(),
+            xdg_data_dirs: xdg_data_dirs.clone(),
         };
         match empty.reload() {
             Ok(loader) => (loader, Vec::new()),
@@ -1671,6 +1710,8 @@ impl ConfigLoader {
                         base: None,
                         base_file: None,
                         dir,
+                        xdg_config_dirs,
+                        xdg_data_dirs,
                     },
                     vec![e],
                 )
@@ -1680,6 +1721,15 @@ impl ConfigLoader {
 
     #[cfg(test)]
     pub(crate) fn from_dir(dir: Option<PathBuf>) -> Self {
+        Self::from_dirs(dir, Vec::new(), Vec::new())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_dirs(
+        dir: Option<PathBuf>,
+        xdg_config_dirs: Vec<PathBuf>,
+        xdg_data_dirs: Vec<PathBuf>,
+    ) -> Self {
         let base_file = dir.as_ref().and_then(|d| document::select(d).ok());
         let base = base_file
             .as_ref()
@@ -1688,6 +1738,8 @@ impl ConfigLoader {
             base,
             base_file,
             dir,
+            xdg_config_dirs,
+            xdg_data_dirs,
         }
     }
 
@@ -1695,7 +1747,13 @@ impl ConfigLoader {
     pub fn reload(&self) -> Result<Self, String> {
         let dir = self.dir.clone();
         let Some(directory) = &dir else {
-            return Ok(Self::default());
+            return Ok(Self {
+                base: None,
+                base_file: None,
+                dir: None,
+                xdg_config_dirs: self.xdg_config_dirs.clone(),
+                xdg_data_dirs: self.xdg_data_dirs.clone(),
+            });
         };
         let path = document::select(directory)?;
         let base = match std::fs::read_to_string(&path) {
@@ -1709,6 +1767,8 @@ impl ConfigLoader {
             base,
             base_file: Some(path),
             dir,
+            xdg_config_dirs: self.xdg_config_dirs.clone(),
+            xdg_data_dirs: self.xdg_data_dirs.clone(),
         })
     }
 
@@ -1742,24 +1802,46 @@ impl ConfigLoader {
         self.dir.as_deref()
     }
 
+    /// Drop-in files from `XDG_DATA_DIRS` and `XDG_CONFIG_DIRS` in merge order
+    /// (lowest to highest precedence, before the user's base config).
+    pub fn xdg_dropin_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for dir in self.xdg_data_dirs.iter().rev() {
+            if self.dir.as_ref() == Some(dir) || self.xdg_config_dirs.contains(dir) {
+                continue;
+            }
+            paths.extend(conf_d_files(dir));
+        }
+        for dir in self.xdg_config_dirs.iter().rev() {
+            if self.dir.as_ref() == Some(dir) {
+                continue;
+            }
+            paths.extend(conf_d_files(dir));
+        }
+        paths
+    }
+
     pub fn dropin_paths(&self) -> Vec<PathBuf> {
         let Some(dir) = &self.dir else {
             return Vec::new();
         };
-        let Ok(entries) = std::fs::read_dir(dir.join("conf.d")) else {
-            return Vec::new();
-        };
-        let mut paths: Vec<PathBuf> = entries
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .filter(|path| {
-                matches!(
-                    path.extension().and_then(|s| s.to_str()),
-                    Some("toml" | "yaml" | "yml")
-                ) && path.is_file()
-            })
-            .collect();
-        paths.sort();
-        paths
+        conf_d_files(dir)
+    }
+
+    /// Plugin package directories in preference order (highest precedence first):
+    /// user's `<config_dir>/plugins`, then `<dir>/sofka/plugins` from `XDG_DATA_DIRS`.
+    pub fn plugin_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if let Some(dir) = &self.dir {
+            dirs.push(dir.join("plugins"));
+        }
+        for dir in &self.xdg_data_dirs {
+            if self.dir.as_ref() == Some(dir) {
+                continue;
+            }
+            dirs.push(dir.join("plugins"));
+        }
+        dirs
     }
 
     /// Override files consulted for the given kubeconfig cluster/context, in
@@ -1818,9 +1900,10 @@ impl ConfigLoader {
             .collect()
     }
 
-    /// Base, drop-ins, then this cluster's and context's override files,
-    /// merged and deserialized, plus the merged override layers alone (for
-    /// [`Resolved::skin_override`]). Problems are pushed onto `warnings`.
+    /// XDG search-path drop-ins, user base, user drop-ins, then this cluster's
+    /// and context's override files, merged and deserialized, plus the merged
+    /// override layers alone (for [`Resolved::skin_override`]). Problems are
+    /// pushed onto `warnings`.
     fn layered(
         &self,
         context: &str,
@@ -1828,48 +1911,62 @@ impl ConfigLoader {
         migrate: bool,
         warnings: &mut Vec<String>,
     ) -> (Config, toml::Value) {
-        let mut merged = self
-            .base
-            .clone()
-            .unwrap_or_else(|| toml::Value::Table(toml::map::Map::new()));
         let mut overlay = toml::Value::Table(toml::map::Map::new());
         let mut migrations = Vec::new();
-        if let Some(path) = self.base_path()
-            && let Some(migration) = key_migration::prepare(&mut merged, &path, warnings)
-        {
-            migrations.push(migration);
-        }
-        let mut base = toml::Value::Table(toml::Table::new());
-        if let Err(e) = merge_config(&mut base, merged) {
-            warnings.push(format!("ignoring invalid base config: {e}"));
-        }
-        let mut merged = base.clone();
+        let mut merged = toml::Value::Table(toml::Table::new());
+        let mut config = Config::default();
 
-        for path in self.dropin_paths() {
-            match read_dropin(&path) {
-                Ok(Some(mut v)) => {
-                    if let Some(migration) = key_migration::prepare(&mut v, &path, warnings) {
+        for path in self.xdg_dropin_paths() {
+            apply_dropin(&path, &mut merged, &mut config, &mut migrations, warnings);
+        }
+
+        if let Some(mut raw_base) = self.base.clone() {
+            let mut base_warnings = Vec::new();
+            let base_migration = self
+                .base_path()
+                .and_then(|path| key_migration::prepare(&mut raw_base, &path, &mut base_warnings));
+            let mut candidate = merged.clone();
+            match merge_config(&mut candidate, raw_base)
+                .and_then(|()| candidate.clone().try_into::<Config>())
+            {
+                Ok(cfg) => {
+                    merged = candidate;
+                    config = cfg;
+                    warnings.extend(base_warnings);
+                    if let Some(migration) = base_migration {
                         migrations.push(migration);
                     }
-                    if let Err(e) = merge_config(&mut merged, v) {
-                        warnings.push(format!("ignoring invalid {}: {e}", path.display()));
-                    }
                 }
-                Ok(None) => {}
-                Err(e) => warnings.push(format!("ignoring invalid {}: {e}", path.display())),
+                Err(e) => {
+                    warnings.push(format!("ignoring invalid base config: {e}"));
+                }
             }
+        }
+
+        for path in self.dropin_paths() {
+            apply_dropin(&path, &mut merged, &mut config, &mut migrations, warnings);
         }
 
         for path in self.override_paths(context, cluster) {
             match read_value(&path) {
                 Ok(Some(mut v)) => {
-                    if let Some(migration) = key_migration::prepare(&mut v, &path, warnings) {
-                        migrations.push(migration);
-                    }
-                    match merge_config(&mut merged, v.clone()) {
-                        Ok(()) => merge(&mut overlay, v),
+                    let mut layer_warnings = Vec::new();
+                    let migration = key_migration::prepare(&mut v, &path, &mut layer_warnings);
+                    let mut candidate = merged.clone();
+                    match merge_config(&mut candidate, v.clone())
+                        .and_then(|()| candidate.clone().try_into::<Config>())
+                    {
+                        Ok(next_config) => {
+                            merged = candidate;
+                            config = next_config;
+                            merge(&mut overlay, v);
+                            warnings.extend(layer_warnings);
+                            if let Some(migration) = migration {
+                                migrations.push(migration);
+                            }
+                        }
                         Err(e) => {
-                            warnings.push(format!("ignoring invalid {}: {e}", path.display()))
+                            warnings.push(format!("ignoring invalid {}: {e}", path.display()));
                         }
                     }
                 }
@@ -1878,18 +1975,10 @@ impl ConfigLoader {
             }
         }
 
-        // A type mismatch introduced by an override drops back to the base
-        // config (validated at load time) rather than losing everything.
-        let mut valid_config = true;
-        let config: Config = merged.try_into().unwrap_or_else(|e| {
-            valid_config = false;
-            warnings.push(format!("ignoring drop-in and cluster overrides: {e}"));
-            base.try_into().unwrap_or_default()
-        });
         if migrate && !migrations.is_empty() {
             key_migration::finish(
                 migrations,
-                valid_config && crate::keymap::Keymap::compile(&config.keys).is_ok(),
+                crate::keymap::Keymap::compile(&config.keys).is_ok(),
                 warnings,
             );
         }
@@ -1899,8 +1988,8 @@ impl ConfigLoader {
     fn resolve_inner(&self, context: &str, cluster: &str, migrate: bool) -> Resolved {
         let mut warnings = Vec::new();
         let (mut config, overlay) = self.layered(context, cluster, migrate, &mut warnings);
-        if let Some(dir) = &self.dir {
-            crate::plugins::load_packages(&dir.join("plugins"), &mut config.plugins, &mut warnings);
+        for dir in self.plugin_dirs() {
+            crate::plugins::load_packages(&dir, &mut config.plugins, &mut warnings);
         }
         // Last, so an inline entry or a user package of the same name wins and
         // a user can replace a shipped plugin without editing sofka.
@@ -2086,7 +2175,7 @@ pub fn merge_layers(layers: impl IntoIterator<Item = toml::Value>) -> toml::Valu
     let mut merged = toml::Value::Table(toml::Table::new());
     for layer in layers {
         let mut next = merged.clone();
-        if merge_config(&mut next, layer).is_ok() {
+        if merge_config(&mut next, layer).is_ok() && next.clone().try_into::<Config>().is_ok() {
             merged = next;
         }
     }
@@ -2126,29 +2215,98 @@ pub(crate) fn sanitize(name: &str) -> String {
     }
 }
 
-fn config_dir() -> Option<PathBuf> {
-    config_dir_from(std::env::var_os("XDG_CONFIG_HOME"), home_dir())
+fn conf_d_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir.join("conf.d")) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| {
+            matches!(
+                path.extension().and_then(|s| s.to_str()),
+                Some("toml" | "yaml" | "yml")
+            ) && path.is_file()
+        })
+        .collect();
+    paths.sort();
+    paths
+}
+
+fn apply_dropin(
+    path: &Path,
+    merged: &mut toml::Value,
+    config: &mut Config,
+    migrations: &mut Vec<key_migration::Migration>,
+    warnings: &mut Vec<String>,
+) {
+    match read_dropin(path) {
+        Ok(Some(mut v)) => {
+            let mut layer_warnings = Vec::new();
+            let migration = key_migration::prepare(&mut v, path, &mut layer_warnings);
+            let mut candidate = merged.clone();
+            match merge_config(&mut candidate, v)
+                .and_then(|()| candidate.clone().try_into::<Config>())
+            {
+                Ok(next_config) => {
+                    *merged = candidate;
+                    *config = next_config;
+                    warnings.extend(layer_warnings);
+                    if let Some(migration) = migration {
+                        migrations.push(migration);
+                    }
+                }
+                Err(e) => {
+                    warnings.push(format!("ignoring invalid {}: {e}", path.display()));
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(e) => warnings.push(format!("ignoring invalid {}: {e}", path.display())),
+    }
+}
+
+pub(crate) fn config_dir() -> Option<PathBuf> {
+    config_dir_from(
+        std::env::var_os("SOFKA_CONFIG_DIR"),
+        std::env::var_os("XDG_CONFIG_HOME"),
+        home_dir(),
+    )
 }
 
 pub(crate) fn home_dir() -> Option<std::ffi::OsString> {
-    std::env::var_os("HOME")
-        .filter(|path| !path.is_empty())
-        .or_else(|| {
-            if cfg!(windows) {
-                std::env::var_os("USERPROFILE").filter(|path| !path.is_empty())
-            } else {
-                None
-            }
-        })
+    home_dir_from(
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+        cfg!(windows),
+    )
+}
+
+fn home_dir_from(
+    home: Option<std::ffi::OsString>,
+    userprofile: Option<std::ffi::OsString>,
+    windows: bool,
+) -> Option<std::ffi::OsString> {
+    home.filter(|path| !path.is_empty()).or_else(|| {
+        windows
+            .then_some(userprofile)
+            .flatten()
+            .filter(|path| !path.is_empty())
+    })
 }
 
 /// Empty is not a setting. An exported `XDG_CONFIG_HOME=""` otherwise resolves
 /// to the relative `sofka`, while `plugin_catalog::config_dir` falls back to
 /// `$HOME/.config/sofka` — so installs would never appear in the session.
+/// `SOFKA_CONFIG_DIR` points directly at sofka's config directory (no `/sofka`
+/// suffix), mirroring `K9S_CONFIG_DIR`.
 fn config_dir_from(
+    sofka_config_dir: Option<std::ffi::OsString>,
     xdg: Option<std::ffi::OsString>,
     home: Option<std::ffi::OsString>,
 ) -> Option<PathBuf> {
+    if let Some(dir) = sofka_config_dir.filter(|path| !path.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
     let base = xdg
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
@@ -2159,13 +2317,56 @@ fn config_dir_from(
     Some(base.join("sofka"))
 }
 
+fn xdg_config_dirs() -> Vec<PathBuf> {
+    xdg_dirs_from(
+        std::env::var_os("XDG_CONFIG_DIRS"),
+        if cfg!(unix) { &["/etc/xdg"] } else { &[] },
+    )
+}
+
+fn xdg_data_dirs() -> Vec<PathBuf> {
+    xdg_dirs_from(
+        std::env::var_os("XDG_DATA_DIRS"),
+        if cfg!(unix) {
+            &["/usr/local/share", "/usr/share"]
+        } else {
+            &[]
+        },
+    )
+}
+
+/// Parse an XDG search path (`XDG_CONFIG_DIRS` or `XDG_DATA_DIRS`) into
+/// `<entry>/sofka` directories in preference order (highest precedence first).
+///
+/// Per the XDG Base Directory Specification:
+/// - Unset or empty falls back to `defaults`.
+/// - Empty entries and relative paths are ignored.
+/// - Duplicates are removed, keeping the first (highest-precedence) entry.
+fn xdg_dirs_from(raw: Option<std::ffi::OsString>, defaults: &[&str]) -> Vec<PathBuf> {
+    let raw = raw.filter(|v| !v.is_empty());
+    let entries: Vec<PathBuf> = match raw {
+        Some(ref val) => std::env::split_paths(val)
+            .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+            .collect(),
+        None => defaults.iter().map(PathBuf::from).collect(),
+    };
+    let mut out = Vec::new();
+    for base in entries {
+        let dir = base.join("sofka");
+        if !out.contains(&dir) {
+            out.push(dir);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn save_dir_defaults_to_temp_and_expands_home() {
-        let home = Some("/home/me");
+        let home = Some(std::ffi::OsStr::new("/home/me"));
         assert_eq!(expand_save_dir(None, home), Ok(std::env::temp_dir()));
         assert_eq!(expand_save_dir(Some("  "), home), Ok(std::env::temp_dir()));
         assert_eq!(
@@ -2173,8 +2374,30 @@ mod tests {
             Ok(PathBuf::from("/home/me"))
         );
         assert_eq!(
+            expand_save_dir(Some("~/"), home),
+            Ok(PathBuf::from("/home/me"))
+        );
+        assert_eq!(
+            expand_save_dir(Some(r"~\"), home),
+            Ok(PathBuf::from("/home/me"))
+        );
+        assert_eq!(
             expand_save_dir(Some("~/k8s/dumps"), home),
             Ok(PathBuf::from("/home/me/k8s/dumps"))
+        );
+        assert_eq!(
+            expand_save_dir(
+                Some(r"~\k8s\dumps"),
+                Some(std::ffi::OsStr::new(r"C:\Users\me"))
+            ),
+            Ok(PathBuf::from(r"C:\Users\me").join(r"k8s\dumps"))
+        );
+        assert_eq!(
+            expand_save_dir(
+                Some("~/k8s/dumps"),
+                Some(std::ffi::OsStr::new(r"C:\Users\me"))
+            ),
+            Ok(PathBuf::from(r"C:\Users\me").join("k8s/dumps"))
         );
         assert_eq!(
             expand_save_dir(Some("/srv/dumps"), home),
@@ -2184,15 +2407,71 @@ mod tests {
             expand_save_dir(Some("~other/dumps"), home),
             Ok(PathBuf::from("~other/dumps"))
         );
+        assert_eq!(
+            expand_save_dir(Some(r"~other\dumps"), home),
+            Ok(PathBuf::from(r"~other\dumps"))
+        );
         assert!(
             expand_save_dir(Some("~/dumps"), None)
                 .unwrap_err()
                 .contains("HOME is not set")
         );
+        assert_eq!(
+            home_dir_from(None, Some(std::ffi::OsString::from(r"C:\Users\me")), true),
+            Some(std::ffi::OsString::from(r"C:\Users\me"))
+        );
+        assert_eq!(
+            home_dir_from(None, Some(std::ffi::OsString::from(r"C:\Users\me")), false),
+            None
+        );
         let toml: Config = toml::from_str("save_dir = \"~/dumps\"").unwrap();
         let yaml: Config = serde_yaml::from_str("save_dir: ~/dumps\n").unwrap();
         assert_eq!(toml.save_dir.as_deref(), Some("~/dumps"));
         assert_eq!(yaml.save_dir.as_deref(), Some("~/dumps"));
+    }
+
+    #[test]
+    fn forward_warnings_validates_port_bounds() {
+        let mk = |name: &str, ports: &str| Forward {
+            name: name.into(),
+            target: "svc/api".into(),
+            namespace: "default".into(),
+            ports: ports.into(),
+            autostart: false,
+            contexts: Vec::new(),
+        };
+        for valid in ["80", "8080:80", "1:65535"] {
+            assert!(
+                forward_warnings(&[mk("ok", valid)]).is_empty(),
+                "expected valid ports: {valid:?}"
+            );
+        }
+        for invalid in [
+            "",
+            "   ",
+            " 8080:443 ",
+            " 8080 : 80 ",
+            "0",
+            "0:80",
+            "80:0",
+            "65536:80",
+            "80:65536",
+            "999999999:0",
+            "+80:80",
+            "abc:80",
+            "80:abc",
+            ":80",
+            "80:",
+            "80:80:80",
+        ] {
+            let warns = forward_warnings(&[mk("bad", invalid)]);
+            assert_eq!(
+                warns.len(),
+                1,
+                "expected warning for {invalid:?}: {warns:?}"
+            );
+            assert!(warns[0].contains("not LOCAL:REMOTE"), "{warns:?}");
+        }
     }
 
     #[test]
@@ -2412,7 +2691,7 @@ mod tests {
         let cfg: Config = toml::from_str(
             r#"
             [[bookmarks]]
-            key = "shift-1"
+            key = "!"
             name = "Prod API failures"
             resource = "pods"
             context = "prod-eu"
@@ -2963,7 +3242,7 @@ bookmarks = []
         std::fs::create_dir_all(&ctx_dir).unwrap();
         std::fs::write(
             dir.join("config.toml"),
-            "default_namespace = \"default\"\n[aliases]\ndep = \"deployments\"\n[skin]\nname = \"gruvbox-dark\"\n",
+            "default_namespace = \"default\"\n[aliases]\ndep = \"deployments\"\n[skin]\nname = \"gruvbox-dark\"\ncursor = \"tint\"\n",
         )
         .unwrap();
         std::fs::write(
@@ -2986,6 +3265,7 @@ bookmarks = []
         assert!(plain.warnings.is_empty());
         assert_eq!(plain.config.default_namespace.as_deref(), Some("default"));
         assert_eq!(plain.config.skin.name.as_deref(), Some("gruvbox-dark"));
+        assert_eq!(plain.config.skin.cursor.as_deref(), Some("tint"));
         assert_eq!(plain.skin_override, None);
         assert!(!plain.config.readonly);
 
@@ -2994,6 +3274,7 @@ bookmarks = []
         assert!(prod.warnings.is_empty());
         assert_eq!(prod.config.default_namespace.as_deref(), Some("prod"));
         assert!(prod.config.skin.background);
+        assert_eq!(prod.config.skin.cursor.as_deref(), Some("tint"));
         assert_eq!(prod.config.aliases.len(), 2);
         assert_eq!(prod.skin_override.as_deref(), Some("catppuccin-latte"));
         assert!(prod.config.readonly);
@@ -3146,21 +3427,244 @@ bookmarks = []
 
     #[test]
     fn an_empty_xdg_config_home_falls_back_instead_of_going_relative() {
-        let dir = |xdg: Option<&str>, home: Option<&str>| {
-            config_dir_from(xdg.map(Into::into), home.map(Into::into))
+        let dir = |sofka: Option<&str>, xdg: Option<&str>, home: Option<&str>| {
+            config_dir_from(
+                sofka.map(Into::into),
+                xdg.map(Into::into),
+                home.map(Into::into),
+            )
         };
         assert_eq!(
-            dir(Some("/xdg"), Some("/home/a")),
+            dir(Some("/custom/sofka"), Some("/xdg"), Some("/home/a")),
+            Some(PathBuf::from("/custom/sofka"))
+        );
+        assert_eq!(
+            dir(Some(""), Some("/xdg"), Some("/home/a")),
+            Some(PathBuf::from("/xdg/sofka"))
+        );
+        assert_eq!(
+            dir(None, Some("/xdg"), Some("/home/a")),
             Some(PathBuf::from("/xdg/sofka"))
         );
         // Exported-but-empty is common under Nix and direnv. It used to resolve
         // to the relative "sofka", which is not where the plugin CLI installs.
         assert_eq!(
-            dir(Some(""), Some("/home/a")),
+            dir(None, Some(""), Some("/home/a")),
             Some(PathBuf::from("/home/a/.config/sofka"))
         );
-        assert_eq!(dir(None, Some("")), None);
-        assert_eq!(dir(Some(""), None), None);
+        assert_eq!(dir(None, None, Some("")), None);
+        assert_eq!(dir(None, Some(""), None), None);
+        assert_eq!(dir(Some(""), Some(""), None), None);
+    }
+
+    #[test]
+    fn xdg_dirs_parse_in_preference_order_with_defaults_and_dedup() {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let abs = |s: &str| {
+            if cfg!(windows) {
+                format!("C:\\{s}")
+            } else {
+                format!("/{s}")
+            }
+        };
+        let a = abs("a");
+        let b = abs("b");
+        let c = abs("c");
+        let raw = format!("{a}{sep}{sep}relative/path{sep}{b}{sep}{a}{sep}{c}");
+        assert_eq!(
+            xdg_dirs_from(Some(raw.into()), &["/default"]),
+            vec![
+                PathBuf::from(&a).join("sofka"),
+                PathBuf::from(&b).join("sofka"),
+                PathBuf::from(&c).join("sofka"),
+            ]
+        );
+        // Unset or empty falls back to defaults.
+        assert_eq!(
+            xdg_dirs_from(None, &["/etc/xdg"]),
+            vec![PathBuf::from("/etc/xdg/sofka")]
+        );
+        assert_eq!(
+            xdg_dirs_from(Some("".into()), &["/usr/local/share", "/usr/share"]),
+            vec![
+                PathBuf::from("/usr/local/share/sofka"),
+                PathBuf::from("/usr/share/sofka"),
+            ]
+        );
+        // Only relative paths yields empty (invalid entries ignored per XDG spec).
+        assert_eq!(
+            xdg_dirs_from(Some("rel/one".into()), &["/etc/xdg"]),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    #[test]
+    fn xdg_data_and_config_dirs_layer_in_reverse_preference_order_before_user_config() {
+        let root = std::env::temp_dir().join(format!("sofka-xdg-layering-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let data_high = root.join("data-high/sofka");
+        let data_low = root.join("data-low/sofka");
+        let cfg_high = root.join("cfg-high/sofka");
+        let cfg_low = root.join("cfg-low/sofka");
+        let user = root.join("user/sofka");
+
+        for dir in [&data_high, &data_low, &cfg_high, &cfg_low, &user] {
+            std::fs::create_dir_all(dir.join("conf.d")).unwrap();
+        }
+
+        // Lowest precedence: data_low
+        std::fs::write(
+            data_low.join("conf.d/10-base.yaml"),
+            "default_namespace: data-low\nplugins:\n  - name: low-plugin\n    palette: low-plugin\n    command: echo\n  - name: shared\n    palette: shared\n    command: from-data-low\n",
+        )
+        .unwrap();
+        // Higher than data_low: data_high
+        std::fs::write(
+            data_high.join("conf.d/10-cluster.yaml"),
+            "plugins_merge: name\ndefault_namespace: data-high\nplugins:\n  - name: high-plugin\n    palette: high-plugin\n    command: echo\n  - name: shared\n    palette: shared\n    command: from-data-high\n",
+        )
+        .unwrap();
+        // Higher than data_dirs: cfg_low
+        std::fs::write(
+            cfg_low.join("conf.d/10-sys.toml"),
+            "default_namespace = \"cfg-low\"\n[aliases]\nsys = \"deployments\"\n",
+        )
+        .unwrap();
+        // Higher than cfg_low: cfg_high
+        std::fs::write(
+            cfg_high.join("conf.d/10-sys.toml"),
+            "default_namespace = \"cfg-high\"\n",
+        )
+        .unwrap();
+        // User base config: sets skin, does not clobber inherited plugins
+        std::fs::write(
+            user.join("config.toml"),
+            "default_namespace = \"user-base\"\n[skin]\nname = \"nord\"\n",
+        )
+        .unwrap();
+        // User conf.d overrides user base
+        std::fs::write(
+            user.join("conf.d/10-personal.toml"),
+            "plugins_merge = \"name\"\n[[plugins]]\nname = \"personal\"\npalette = \"personal\"\ncommand = \"echo\"\n",
+        )
+        .unwrap();
+
+        let loader = ConfigLoader::from_dirs(
+            Some(user.clone()),
+            vec![cfg_high.clone(), cfg_low.clone()],
+            vec![data_high.clone(), data_low.clone()],
+        );
+
+        assert_eq!(
+            loader.xdg_dropin_paths(),
+            vec![
+                data_low.join("conf.d/10-base.yaml"),
+                data_high.join("conf.d/10-cluster.yaml"),
+                cfg_low.join("conf.d/10-sys.toml"),
+                cfg_high.join("conf.d/10-sys.toml"),
+            ]
+        );
+
+        let r = loader.resolve("", "");
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert_eq!(r.config.default_namespace.as_deref(), Some("user-base"));
+        assert_eq!(r.config.skin.name.as_deref(), Some("nord"));
+        assert_eq!(
+            r.config.aliases.get("sys").map(String::as_str),
+            Some("deployments")
+        );
+        assert!(r.config.plugins.iter().any(|p| p.name == "low-plugin"));
+        assert!(r.config.plugins.iter().any(|p| p.name == "high-plugin"));
+        assert!(r.config.plugins.iter().any(|p| p.name == "personal"));
+        let shared = r
+            .config
+            .plugins
+            .iter()
+            .find(|p| p.name == "shared")
+            .unwrap();
+        assert_eq!(
+            shared.command, "from-data-high",
+            "higher-precedence XDG_DATA_DIRS entry wins"
+        );
+
+        // Reload preserves XDG search dirs even when user dir is None.
+        let xdg_only = ConfigLoader::from_dirs(
+            None,
+            vec![cfg_high.clone(), cfg_low.clone()],
+            vec![data_high.clone(), data_low.clone()],
+        );
+        let reloaded = xdg_only.reload().unwrap();
+        let r2 = reloaded.resolve("", "");
+        assert_eq!(r2.config.default_namespace.as_deref(), Some("cfg-high"));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn xdg_data_dirs_discover_plugin_packages_with_user_precedence() {
+        let root = std::env::temp_dir().join(format!("sofka-xdg-plugins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let user = root.join("user/sofka");
+        let data_high = root.join("data-high/sofka");
+        let data_low = root.join("data-low/sofka");
+
+        let write_pkg = |base: &Path, id: &str, name: &str, palette: &str, cmd: &str| {
+            let pkg = base.join("plugins").join(id);
+            std::fs::create_dir_all(&pkg).unwrap();
+            std::fs::write(
+                pkg.join("plugin.toml"),
+                format!(
+                    "schema_version = 2\n\n[[commands]]\nname = \"{name}\"\npalette = \"{palette}\"\ncommand = \"{cmd}\"\nscopes = [\"pods\"]\noutput = \"report\"\n"
+                ),
+            )
+            .unwrap();
+        };
+
+        write_pkg(&user, "user-pkg", "User Pkg", "user-pkg", "echo");
+        write_pkg(&user, "override-me", "Override Me", "override-me", "echo");
+        write_pkg(
+            &data_high,
+            "override-me",
+            "Override Me",
+            "override-me",
+            "true",
+        );
+        write_pkg(&data_high, "shared-pkg", "Shared Pkg", "shared-pkg", "echo");
+        write_pkg(&data_low, "shared-pkg", "Shared Pkg", "shared-pkg", "true");
+        write_pkg(&data_low, "low-pkg", "Low Pkg", "low-pkg", "echo");
+
+        let loader = ConfigLoader::from_dirs(
+            Some(user.clone()),
+            Vec::new(),
+            vec![data_high.clone(), data_low.clone(), user.clone()],
+        );
+        assert_eq!(
+            loader.plugin_dirs(),
+            vec![
+                user.join("plugins"),
+                data_high.join("plugins"),
+                data_low.join("plugins"),
+            ]
+        );
+
+        let r = loader.resolve("", "");
+        let find = |name: &str| r.config.plugins.iter().find(|p| p.name == name);
+        assert!(find("User Pkg").is_some());
+        assert!(find("Low Pkg").is_some());
+        assert_eq!(
+            find("Override Me").unwrap().command,
+            "echo",
+            "user plugin package wins over XDG_DATA_DIRS"
+        );
+        assert_eq!(
+            find("Shared Pkg").unwrap().command,
+            "echo",
+            "earlier XDG_DATA_DIRS package wins over later one"
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -3304,9 +3808,10 @@ bookmarks = []
         };
         assert_eq!(shown("admin"), ("prod admin", Some("red")));
         assert_eq!(shown("view"), ("prod", Some("red")));
-        assert!(
-            !badges.contains_key("broken"),
-            "an invalid override drops every override, as in resolve"
+        assert_eq!(
+            shown("broken"),
+            ("prod", Some("red")),
+            "an invalid context override is skipped without dropping earlier layers"
         );
         assert_eq!(shown("dev"), ("everywhere", Some("blue")));
         for (context, cluster) in &contexts {
@@ -3318,5 +3823,84 @@ bookmarks = []
             assert_eq!(badge.as_ref(), badges.get(context), "{context}");
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_context_override_keeps_dropins_and_cluster_safety_without_leaking_skin() {
+        let dir =
+            std::env::temp_dir().join(format!("sofka-cfg-incremental-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dropin_dir = dir.join("conf.d");
+        let cluster_dir = dir.join("clusters").join("prod");
+        let context_dir = cluster_dir.join("admin");
+        std::fs::create_dir_all(&dropin_dir).unwrap();
+        std::fs::create_dir_all(&context_dir).unwrap();
+
+        std::fs::write(
+            dir.join("config.toml"),
+            "default_namespace = \"base\"\nreadonly = false\n[skin]\nname = \"catppuccin-mocha\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dropin_dir.join("10-safety.toml"),
+            "[aliases]\nks = \"kustomizations\"\n[[guardrails]]\nactions = [\"delete\"]\ndeny = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            cluster_dir.join("config.toml"),
+            "readonly = true\n[skin]\nname = \"gruvbox-dark\"\n",
+        )
+        .unwrap();
+        let bad_context = context_dir.join("config.toml");
+        let bad_text =
+            "readonly = \"yes\"\n[skin]\nname = \"nord\"\n[keys]\npalette_next = \"ctrl-n\"\n";
+        std::fs::write(&bad_context, bad_text).unwrap();
+
+        let loader = ConfigLoader {
+            dir: Some(dir.clone()),
+            ..Default::default()
+        }
+        .reload()
+        .unwrap();
+        let resolved = loader.resolve("admin", "prod");
+
+        assert!(
+            resolved.config.readonly,
+            "cluster readonly=true must survive a bad context override"
+        );
+        assert_eq!(
+            resolved.config.guardrails.len(),
+            1,
+            "drop-in guardrails must survive a bad context override"
+        );
+        assert!(resolved.config.guardrails[0].deny);
+        assert_eq!(
+            resolved.config.aliases.get("ks").map(String::as_str),
+            Some("kustomizations")
+        );
+        assert_eq!(
+            resolved.skin_override.as_deref(),
+            Some("gruvbox-dark"),
+            "rejected override must not leak its [skin].name into overlay"
+        );
+        assert_eq!(
+            resolved.warnings.len(),
+            1,
+            "expected a single warning naming the bad override: {:?}",
+            resolved.warnings
+        );
+        assert!(
+            resolved.warnings[0].contains(&bad_context.display().to_string()),
+            "{:?}",
+            resolved.warnings
+        );
+        assert_eq!(
+            std::fs::read_to_string(&bad_context).unwrap(),
+            bad_text,
+            "rejected override must not be migrated on disk"
+        );
+        assert!(!context_dir.join("config.toml.bak").exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

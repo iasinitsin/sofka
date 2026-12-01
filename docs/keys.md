@@ -59,6 +59,7 @@ ownership scope are cleared. Startup still uses the configured default resource.
 | `:workloads [ns]` / `:wk`                                    | deployments, statefulsets, daemonsets, cronjobs, jobs and pods in one table; row keys act on the row's own kind                                                                                                       |
 | `:ns-resources [ns]`                                         | namespaced kinds with objects in the namespace (default: current; `all`/`*` = all namespaces) and how many; `⏎` opens the kind in that namespace, `r` counts again                                                    |
 | `R` (namespaces view)                                        | open `:ns-resources` for the selected namespace                                                                                                                                                                       |
+| `Ctrl+A` / `:api-resources` / `:aliases`                     | browse all discovered listable API resources, CRDs, and aliases; `⏎` opens one, `r` refreshes discovery; configured actions take precedence over `Ctrl+A`                                                             |
 | `O` (workloads view)                                         | show or hide pods and jobs that a listed workload owns                                                                                                                                                                |
 | `n` / `0`                                                    | namespace switcher / all namespaces; `0` also selects all namespaces inside the switcher while the filter is empty                                                                                                    |
 | `W`                                                          | switch to the selected resource's namespace and keep the resource kind                                                                                                                                                |
@@ -77,7 +78,7 @@ ownership scope are cleared. Startup still uses the configured default resource.
 | `u` / `:adjacent`                                            | adjacent view: owners, children, and the objects the selection names or is named by (`⏎` opens one)                                                                                                                   |
 | `c` (adjacent view)                                          | Discover direct children of a namespaced custom resource. Search starts on request. Results can be incomplete; see the limits in [Features](features.md).                                                             |
 | `:gitops` / `:flux`                                          | Flux owner, source, revisions & reconciliation chain for the selection (`⏎` to jump)                                                                                                                                  |
-| `:argocd` / `:argo`                                          | Argo CD Application sync/health, source, managed resources & what's blocking, for the selection or the Application that manages it (`⏎` to jump, `c` to expand what a resource owns)                                  |
+| `:argocd` / `:argo`                                          | Argo CD Application sync/health, source, managed resources & blockers (`⏎` jump, `c` expand owned children, `space` mark, `t` actions on row 0 or child apps, `s` selective sync in current app)                      |
 | `:users` / `:groups`                                         | List subjects from RBAC bindings across all namespaces. Enter shows directly bound rules.                                                                                                                             |
 | `:policy [u:name \| g:name \| s:ns/name]`                    | Show directly bound rules. Without an argument, use the selected service account.                                                                                                                                     |
 | `Enter` (Role, ClusterRole, RoleBinding, ClusterRoleBinding) | Show rules. Follow the binding's role reference when needed.                                                                                                                                                          |
@@ -219,7 +220,8 @@ was started from. See [Manifest browser](features.md#manifest-browser).
 `ctrl-s` save to a file in `save_dir` · `F` fullscreen (no chrome, clean text selection) ·
 `0`–`5` time anchors (tail · 1m · 5m · 15m · 30m · 1h) · `T` custom lookback (`s`/`m`/`h`/`d`/`w`, compound like `1h30m`, decimal like `1.5h`, or `tail` for kubelet logs)
 (VictoriaLogs views) · `esc` back. The newest line anchors to the bottom of the
-viewport.
+viewport. Scrolling up pauses autoscroll; scrolling back to the bottom (or
+pressing `G`) resumes it.
 
 `t` shows or hides timestamps in the current buffer without restarting the
 streams. Log lines keep their timestamp order in both display settings.

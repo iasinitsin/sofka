@@ -6,8 +6,11 @@ use serde_json::json;
 use std::time::Instant;
 use tokio::sync::mpsc::{self, Receiver};
 
+mod api_resources;
 #[cfg(unix)]
 mod clipboard;
+mod cluster_ops;
+mod config_apply;
 mod context_badge;
 mod credentials;
 mod delete;
@@ -15,6 +18,8 @@ mod dir;
 mod discovery;
 mod exec_auth;
 mod flux;
+mod guardrails_hardening;
+mod k8s_network;
 mod karpenter;
 mod kubeconfig;
 mod label_filter;
@@ -24,7 +29,9 @@ mod namespace_patterns;
 mod node_roles;
 mod ns_resources;
 mod oidc;
+mod overlay_lifecycle;
 mod owner_jump;
+mod panics_perf;
 mod pin_columns;
 mod plugin_form;
 mod popup_wrapping;
@@ -34,6 +41,7 @@ mod rediscovery;
 mod restart;
 mod resume;
 mod rollout;
+mod runtime_terminal;
 mod save;
 mod scale;
 mod server_table;
@@ -119,18 +127,237 @@ fn palette_doc_check_rejects_missing_gitops_and_argocd_rows() {
     }
 }
 
+#[test]
+fn every_keymap_scope_and_action_is_in_keybindings_doc() {
+    use crate::keymap::{Action, Keymap};
+    use crate::keys::KeyChord;
+    use std::collections::BTreeMap;
+
+    let doc = include_str!("../../docs/keybindings.md");
+    let mut documented: BTreeMap<String, BTreeMap<String, Vec<KeyChord>>> = BTreeMap::new();
+    let mut current_scope: Option<String> = None;
+    for line in doc.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("### `[keys.")
+            && let Some(scope) = rest.strip_suffix("]`")
+        {
+            current_scope = Some(scope.to_string());
+            documented.entry(scope.to_string()).or_default();
+            continue;
+        }
+        if trimmed.starts_with("## ") || trimmed.starts_with("### ") {
+            current_scope = None;
+            continue;
+        }
+        let Some(scope) = current_scope.as_ref() else {
+            continue;
+        };
+        let Some(row) = trimmed.strip_prefix('|') else {
+            continue;
+        };
+        let cols: Vec<&str> = row.split('|').map(str::trim).collect();
+        if cols.len() < 2 {
+            continue;
+        }
+        let Some(action) = cols[0].strip_prefix('`').and_then(|s| s.strip_suffix('`')) else {
+            continue;
+        };
+        let chords = if cols[1] == "unbound" {
+            Vec::new()
+        } else {
+            cols[1]
+                .split('`')
+                .skip(1)
+                .step_by(2)
+                .map(|raw| {
+                    KeyChord::parse(raw).unwrap_or_else(|e| {
+                        panic!("invalid chord {raw:?} in [{scope}].{action}: {e}")
+                    })
+                })
+                .collect()
+        };
+        assert!(
+            documented
+                .get_mut(scope)
+                .unwrap()
+                .insert(action.to_string(), chords)
+                .is_none(),
+            "duplicate row [{scope}].{action} in docs/keybindings.md"
+        );
+    }
+
+    let mut expected: BTreeMap<String, BTreeMap<String, Vec<KeyChord>>> = BTreeMap::new();
+    let default_map = Keymap::default();
+    for (scope, action, chords) in default_map.entries() {
+        // Intro-documented shared actions live in the prose header rather than
+        // repeating across every per-scope table.
+        if matches!(
+            action,
+            Action::Quit
+                | Action::Compact
+                | Action::PluginActivity
+                | Action::Suspend
+                | Action::ClearLine
+                | Action::DeleteWord
+                | Action::Command
+                | Action::Help
+        ) {
+            continue;
+        }
+        // Omit auto-generated shifted navigation aliases when the unshifted
+        // key is already in the same action's bindings (preserving explicit
+        // local defaults like table's `range_up = shift-up`).
+        let local: Vec<KeyChord> = chords
+            .iter()
+            .copied()
+            .filter(|c| {
+                !(c.shift
+                    && !c.ctrl
+                    && !c.alt
+                    && chords
+                        .iter()
+                        .any(|base| !base.shift && !base.ctrl && !base.alt && base.code == c.code))
+            })
+            .collect();
+        expected
+            .entry(scope.to_string())
+            .or_default()
+            .insert(action.name().to_string(), local);
+    }
+
+    let doc_scopes: Vec<&String> = documented.keys().collect();
+    let expected_scopes: Vec<&String> = expected.keys().collect();
+    assert_eq!(
+        doc_scopes, expected_scopes,
+        "scopes in docs/keybindings.md drifted from Keymap::default()"
+    );
+    for (scope, expected_actions) in &expected {
+        let doc_actions = &documented[scope];
+        let doc_names: Vec<&String> = doc_actions.keys().collect();
+        let expected_names: Vec<&String> = expected_actions.keys().collect();
+        assert_eq!(
+            doc_names, expected_names,
+            "actions in docs/keybindings.md [keys.{scope}] drifted from Keymap::default()"
+        );
+        for (action, expected_chords) in expected_actions {
+            assert_eq!(
+                &doc_actions[action], expected_chords,
+                "default bindings in docs/keybindings.md [keys.{scope}].{action} drifted"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_palette_command_is_in_help_screen() {
+    let (mut app, _rx) = test_app();
+    app.handle_key(press(KeyCode::Char('?'))).unwrap();
+    assert_eq!(app.mode, Mode::Help);
+
+    let (lines, _, sections) = crate::ui::build_help(&app, 120);
+    let commands_idx = sections
+        .iter()
+        .position(|(title, _)| title.starts_with("Commands"))
+        .expect("Commands section in help");
+    let start = usize::from(sections[commands_idx].1);
+    let end = sections
+        .get(commands_idx + 1)
+        .map_or(lines.len(), |(_, row)| usize::from(*row));
+
+    let mut documented = Vec::new();
+    for line in &lines[start..end] {
+        let text = line.to_string();
+        for token in
+            text.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | '·' | '/'))
+        {
+            if let Some(cmd) = token.strip_prefix(':') {
+                let cmd = cmd.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+                if !cmd.is_empty() {
+                    documented.push(cmd.to_string());
+                }
+            }
+        }
+    }
+
+    let missing: Vec<&str> = PALETTE_COMMANDS
+        .iter()
+        .filter_map(|command| command.names.first().copied())
+        .chain(std::iter::once("plugin-cancel"))
+        .filter(|name| !documented.iter().any(|found| found == name))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "palette commands missing from `?` help: {missing:?}"
+    );
+}
+
+#[test]
+fn every_palette_command_is_in_features_doc() {
+    let doc = include_str!("../../docs/features.md");
+    let bullet_start = doc
+        .find("- **Command palette**")
+        .expect("Command palette bullet in docs/features.md");
+    let rest = &doc[bullet_start..];
+    let bullet_end = rest[1..].find("\n- **").map_or(rest.len(), |idx| idx + 1);
+    let bullet = &rest[..bullet_end];
+    let palette_list: Vec<&str> = bullet.split('`').skip(1).step_by(2).collect();
+
+    let missing_from_list: Vec<&str> = PALETTE_COMMANDS
+        .iter()
+        .filter_map(|command| command.names.first().copied())
+        .filter(|name| !palette_list.contains(name))
+        .collect();
+    assert!(
+        missing_from_list.is_empty(),
+        "palette commands missing from Command palette list in docs/features.md: {missing_from_list:?}"
+    );
+
+    let colon_refs: std::collections::BTreeSet<&str> = doc
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '`' | '(' | ')' | '[' | ']' | ',' | '/' | '·' | '"' | '\''
+                )
+        })
+        .filter_map(|token| token.strip_prefix(':'))
+        .map(|cmd| cmd.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-'))
+        .filter(|cmd| !cmd.is_empty())
+        .collect();
+    let missing_colon_ref: Vec<&str> = PALETTE_COMMANDS
+        .iter()
+        .filter_map(|command| command.names.first().copied())
+        .filter(|name| !colon_refs.contains(name))
+        .collect();
+    assert!(
+        missing_colon_ref.is_empty(),
+        "palette commands missing `:<name>` reference in docs/features.md: {missing_colon_ref:?}"
+    );
+}
+
 fn obj(v: serde_json::Value) -> DynamicObject {
     serde_json::from_value(v).unwrap()
 }
 
 fn test_app() -> (App, Receiver<Msg>) {
+    crate::theme::reset_for_test();
     let (tx, rx) = mpsc::channel(1024);
     let mut app = App::new(Cluster::fake(), tx);
     // Stub the port-forward spawner so tests don't require kubectl on PATH.
     app.pf_spawner = |_argv| {
-        tokio::process::Command::new("sleep")
-            .arg("30")
-            .stdin(std::process::Stdio::null())
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut cmd = tokio::process::Command::new("ping");
+            cmd.args(["-n", "31", "127.0.0.1"]);
+            cmd
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut cmd = tokio::process::Command::new("sleep");
+            cmd.arg("30");
+            cmd
+        };
+        cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -507,13 +734,15 @@ async fn mock_gzip_api() -> (
 }
 
 /// A `Cluster` whose client talks to `url` instead of a real API server.
-fn mock_cluster(url: &str) -> Cluster {
+async fn mock_cluster(url: &str) -> Cluster {
     let mut config = kube::Config::new(url.parse().expect("mock url"));
     // The client's own retry policy would turn each 403 into a long stall;
     // this test is about the app's fallback, not the client's retries.
     config.default_retry = false;
     let mut cluster = Cluster::fake();
-    cluster.client = crate::k8s::build_client(config, false, false).expect("mock client");
+    cluster.client = crate::k8s::build_client(config, false, false)
+        .await
+        .expect("mock client");
     cluster.cluster_url = url.into();
     cluster
 }
@@ -526,7 +755,7 @@ fn mock_cluster(url: &str) -> Cluster {
 async fn node_pods_survives_a_forbidden_watch_without_hammering_the_api() {
     let (url, seen) = mock_pods_api().await;
     let (tx, mut rx) = mpsc::channel(1024);
-    let mut app = App::new(mock_cluster(&url), tx);
+    let mut app = App::new(mock_cluster(&url).await, tx);
 
     app.spawn_node_pods_poll();
 
@@ -571,7 +800,7 @@ async fn node_pods_counts_follow_the_watch_incrementally() {
 
     let (url, frames, _seen) = mock_pods_stream_api(vec![INITIAL]).await;
     let (tx, mut rx) = mpsc::channel(1024);
-    let mut app = App::new(mock_cluster(&url), tx);
+    let mut app = App::new(mock_cluster(&url).await, tx);
     app.spawn_node_pods_poll();
 
     // Nothing is published until `InitDone`: a partial initial list would walk
@@ -620,7 +849,7 @@ async fn node_pods_rebuilds_counts_after_a_desync_resync() {
 
     let (url, frames, _seen) = mock_pods_stream_api(vec![INITIAL, AFTER_RESYNC]).await;
     let (tx, mut rx) = mpsc::channel(1024);
-    let mut app = App::new(mock_cluster(&url), tx);
+    let mut app = App::new(mock_cluster(&url).await, tx);
     app.spawn_node_pods_poll();
 
     await_counts(&mut rx, &[("node-a", 2)]).await;
@@ -643,7 +872,7 @@ async fn node_pods_rebuilds_counts_after_a_desync_resync() {
 async fn node_pods_backs_off_when_the_initial_list_keeps_failing() {
     let (url, attempts) = mock_pods_failing_api().await;
     let (tx, _rx) = mpsc::channel(1024);
-    let mut app = App::new(mock_cluster(&url), tx);
+    let mut app = App::new(mock_cluster(&url).await, tx);
     app.spawn_node_pods_poll();
 
     // Three attempts is enough to see the interval grow: the delays are
@@ -680,7 +909,7 @@ async fn node_pods_backs_off_when_the_initial_list_keeps_failing() {
 async fn the_client_negotiates_and_inflates_gzip() {
     let (url, headers, _frames) = mock_gzip_api().await;
     let (tx, mut rx) = mpsc::channel(1024);
-    let mut app = App::new(mock_cluster(&url), tx);
+    let mut app = App::new(mock_cluster(&url).await, tx);
 
     app.spawn_node_pods_poll();
 
@@ -698,7 +927,7 @@ async fn the_client_negotiates_and_inflates_gzip() {
 async fn refresh_keeps_pod_updates_and_deletes_working_with_gzip_available() {
     let (url, headers, frames) = mock_gzip_api().await;
     let (tx, mut rx) = mpsc::channel(1024);
-    let mut app = App::new(mock_cluster(&url), tx);
+    let mut app = App::new(mock_cluster(&url).await, tx);
     app.kind = app.cluster.resolve("pods");
     app.kind_plural = "pods".into();
     app.namespace = "default".into();
@@ -1920,6 +2149,7 @@ async fn skin_palette_command_opens_picker() {
 
 #[tokio::test]
 async fn skin_picker_previews_selection_and_restores_on_escape() {
+    let _theme = crate::theme::test_guard();
     let mocha = crate::theme::builtin("catppuccin-mocha").unwrap();
     let latte = crate::theme::builtin("catppuccin-latte").unwrap();
     crate::theme::set(mocha);
@@ -1965,6 +2195,7 @@ async fn skin_picker_previews_selection_and_restores_on_escape() {
 
 #[tokio::test]
 async fn skin_preview_survives_palette_visits_and_restores_when_a_command_leaves() {
+    let _theme = crate::theme::test_guard();
     let mocha = crate::theme::builtin("catppuccin-mocha").unwrap();
     let latte = crate::theme::builtin("catppuccin-latte").unwrap();
     crate::theme::set(mocha);
@@ -2013,6 +2244,7 @@ async fn skin_preview_survives_palette_visits_and_restores_when_a_command_leaves
 
 #[tokio::test]
 async fn reload_with_an_unknown_skin_restores_the_skin_preview() {
+    let _theme = crate::theme::test_guard();
     let mocha = crate::theme::builtin("catppuccin-mocha").unwrap();
     let latte = crate::theme::builtin("catppuccin-latte").unwrap();
     crate::theme::set(mocha);
@@ -2253,7 +2485,7 @@ async fn saved_forwards_show_as_stopped_until_running() {
         ns: "argocd".into(),
         target: "svc/argocd-server".into(),
         ports: "8080:443".into(),
-        child: spawn_test_child("sleep", "5"),
+        child: spawn_sleep_child(),
     });
     assert!(app.forward_running("argocd"));
     let stopped: Vec<&str> = app
@@ -3039,7 +3271,7 @@ async fn has_port_forward_matches_context_cluster_url_and_kind() {
         ns: "default".into(),
         target: "svc/web".into(),
         ports: "8080:80".into(),
-        child: spawn_test_child("sleep", "30"),
+        child: spawn_sleep_child(),
     });
 
     // Matching kind + ns + name → match.
@@ -3075,7 +3307,7 @@ async fn has_port_forward_pod_target_no_prefix() {
         ns: "default".into(),
         target: "pod/db".into(),
         ports: "5432:5432".into(),
-        child: spawn_test_child("sleep", "30"),
+        child: spawn_sleep_child(),
     });
     // Pod target matches via pod/db spelling.
     assert!(app.has_port_forward("default", "db", "pods"));
@@ -3094,7 +3326,7 @@ async fn has_port_forward_matches_saved_pod_target_spelling() {
         ns: "default".into(),
         target: "pod/db".into(),
         ports: "5432:5432".into(),
-        child: spawn_test_child("sleep", "30"),
+        child: spawn_sleep_child(),
     });
     assert!(app.has_port_forward("default", "db", "pods"));
     assert!(!app.has_port_forward("default", "db", "services"));
@@ -3951,6 +4183,93 @@ async fn horizontal_scroll_clips_wide_characters_at_both_edges() {
 }
 
 #[tokio::test]
+async fn huge_service_ports_renders_and_scrolls_without_panicking() {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let (mut app, _rx) = test_app();
+    app.handle_key(press(KeyCode::Char(':'))).unwrap();
+    for ch in "services".chars() {
+        app.handle_key(press(KeyCode::Char(ch))).unwrap();
+    }
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+
+    // 7,000 ports produces >70,000 display columns in PORTS (exceeding u16::MAX).
+    let ports: Vec<_> = (10000..17000)
+        .map(|port| json!({"port": port, "protocol": "TCP"}))
+        .collect();
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "v1", "kind": "Service",
+            "metadata": {"name": "huge-svc", "namespace": "default"},
+            "spec": {"type": "ClusterIP", "clusterIP": "10.0.0.1", "ports": ports}
+        }),
+    );
+
+    let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+
+    // Flex scroll cap keeps trailing columns (AGE) reachable rather than 65k cells away.
+    assert!(
+        app.col_scroll_max > 0 && app.col_scroll_max < 500,
+        "unexpected col_scroll_max: {}",
+        app.col_scroll_max
+    );
+    let steps = app.col_scroll_max / 5 + 2;
+    for _ in 0..steps {
+        app.handle_key(press(KeyCode::Right)).unwrap();
+    }
+    term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    assert_eq!(app.col_offset, app.col_scroll_max);
+    let headers = app.display_headers().to_vec();
+    let age_idx = headers.iter().position(|h| h == "AGE").unwrap();
+    let hit = app.table_hit.borrow().clone().unwrap();
+    assert!(
+        hit.cols.iter().any(|&(_, _, idx)| idx == age_idx),
+        "AGE column should be visible at max horizontal scroll"
+    );
+
+    // Filtering still matches ports deep in the full cell text.
+    app.handle_key(press(KeyCode::Char('/'))).unwrap();
+    for ch in "16500/TCP".chars() {
+        app.handle_key(press(KeyCode::Char(ch))).unwrap();
+    }
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert_eq!(app.row_count(), 1);
+    term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+}
+
+#[tokio::test]
+async fn explicit_u16_max_column_width_renders_without_panicking() {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let (mut app, _rx) = test_app();
+    install_views(
+        &mut app,
+        r#"
+        [[views."cert-manager.io/v1/certificates".columns]]
+        name = "HUGE"
+        path = "/spec/value"
+        width = 65535
+    "#,
+    );
+    app.switch_kind("certificates");
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "cert-manager.io/v1", "kind": "Certificate",
+            "metadata": {"name": "web", "namespace": "default"},
+            "spec": {"value": "x".repeat(usize::from(u16::MAX) + 100)}
+        }),
+    );
+
+    let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    app.handle_key(press(KeyCode::Right)).unwrap();
+    term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+}
+
+#[tokio::test]
 async fn mouse_capture_defaults_off_and_can_be_enabled_from_the_palette() {
     let (mut app, _rx) = test_app();
     assert!(!app.mouse_enabled);
@@ -4100,10 +4419,14 @@ async fn notify_note_prefixes_messages_and_replaces_without_toggling_off() {
     let long = deliver(&mut app).unwrap();
     assert!(long.ends_with("pod/web: Ready True → False"), "{long}");
 
-    // Bare :notify still toggles it off and forgets the note.
+    // Bare :notify still toggles it off, drops late messages from the stopped
+    // watch, and forgets the note when re-enabled.
     run(&mut app, ":notify");
     assert!(app.notify_tasks.is_empty());
     assert!(app.notify_notes.is_empty());
+    assert_eq!(deliver(&mut app), None);
+    run(&mut app, ":notify");
+    assert_eq!(app.notify_tasks.len(), 1);
     assert_eq!(
         deliver(&mut app).as_deref(),
         Some("pod/web: Ready True → False")
@@ -4201,6 +4524,8 @@ async fn context_switch_stops_notifications_and_drops_stale_messages() {
 #[tokio::test]
 async fn notify_msg_flashes_and_queues_bell() {
     let (mut app, _rx) = test_app();
+    app.notify_tasks
+        .insert("pods/default/web".into(), tokio::spawn(async {}));
     app.handle_msg(Msg::Notify {
         epoch: app.notify_epoch,
         id: "pods/default/web".into(),
@@ -4222,6 +4547,8 @@ async fn notification_bursts_coalesce_into_one_delivery() {
     // leave as a single bounded delivery.
     let (mut app, _rx) = test_app();
     let epoch = app.notify_epoch;
+    app.notify_tasks
+        .insert("pods/default/web".into(), tokio::spawn(async {}));
     app.handle_msg(Msg::Notify {
         epoch,
         id: "pods/default/web".into(),
@@ -5425,6 +5752,10 @@ async fn logs_pause_freezes_and_survives_new_lines() {
     let (mut app, _rx) = test_app();
     app.mode = Mode::Logs;
     app.return_mode = Mode::Table;
+    app.handle_msg(Msg::LogLines {
+        generation: app.log_gen,
+        lines: (0..100).map(|i| format!("initial {i}")).collect(),
+    });
     // Simulate a drawn frame: 100 display rows, 40-high viewport → the
     // follow anchor (and deepest offset) is row 60.
     app.logs.follow = true;
@@ -5452,16 +5783,157 @@ async fn logs_pause_freezes_and_survives_new_lines() {
     assert!(!app.logs.follow);
     assert_eq!(app.logs.view.scroll, 0);
 
-    // `G` re-arms autoscroll (the next draw will re-anchor to the bottom).
+    // `G` re-arms autoscroll and anchors to the current bottom (600 - 40).
     app.handle_key(press(KeyCode::Char('G'))).unwrap();
     assert!(app.logs.follow);
+    assert_eq!(app.logs.view.scroll, 560);
 
-    // Down-scroll is clamped to the deepest offset (rows - height = 60), so
-    // it can't overshoot past the bottom-pinned last page.
-    app.logs.view.scroll = 60;
+    // Down-scroll at the bottom stays clamped to the deepest offset
+    // (rows - height = 560) and keeps autoscroll active.
     app.handle_key(press(KeyCode::Char('j'))).unwrap();
+    assert!(app.logs.follow);
+    assert_eq!(app.logs.view.scroll, 560);
+}
+
+#[tokio::test]
+async fn logs_scroll_down_to_bottom_resumes_autoscroll_and_trims() {
+    let (mut app, _rx) = test_app();
+    use_keys(&mut app, HALF_PAGE_KEYS);
+    app.logs_cfg.buffer = 50;
+    app.mode = Mode::Logs;
+    app.return_mode = Mode::Table;
+    app.handle_msg(Msg::LogLines {
+        generation: app.log_gen,
+        lines: (0..50).map(|i| format!("initial {i}")).collect(),
+    });
+    app.logs.follow = true;
+    app.logs.view.scroll = 10;
+    app.logs.viewport_rows = 50;
+    app.logs.viewport_h = 40;
+
+    // Scrolling down while already following at the bottom keeps autoscroll on.
+    for key in [
+        press(KeyCode::Down),
+        press(KeyCode::Char('j')),
+        press(KeyCode::PageDown),
+        ctrl(KeyCode::Char('d')),
+    ] {
+        app.handle_key(key).unwrap();
+        assert!(app.logs.follow);
+        assert_eq!(app.logs.view.scroll, 10);
+    }
+
+    // Scrolling down while following after new lines arrive (before a redraw)
+    // stays in follow mode instead of pausing against the stale scroll offset.
+    app.logs_cfg.buffer = 60;
+    app.handle_msg(Msg::LogLines {
+        generation: app.log_gen,
+        lines: (0..5).map(|i| format!("live {i}")).collect(),
+    });
+    app.handle_key(press(KeyCode::Down)).unwrap();
+    assert!(app.logs.follow);
+    assert_eq!(app.logs.view.scroll, 15);
+    assert_eq!(app.logs.viewport_rows, 55);
+    app.logs_cfg.buffer = 50;
+    app.trim_log_buffer();
+    app.logs.viewport_rows = 50;
+    app.logs.view.scroll = 10;
+
+    // Scroll up two rows → paused at 8 (old bottom was 10).
+    app.handle_key(press(KeyCode::Up)).unwrap();
+    app.handle_key(press(KeyCode::Up)).unwrap();
     assert!(!app.logs.follow);
-    assert_eq!(app.logs.view.scroll, 60);
+    assert_eq!(app.logs.view.scroll, 8);
+
+    // Append 30 lines while paused without redrawing: buffer is now 80 lines
+    // (actual bottom is 40, stale `viewport_rows` is still 50 / bottom 10).
+    app.handle_msg(Msg::LogLines {
+        generation: app.log_gen,
+        lines: (0..30).map(|i| format!("paused {i}")).collect(),
+    });
+    assert_eq!(app.logs.view.lines.len(), 80);
+
+    // Stepping across the stale bottom (10) must keep autoscroll paused and
+    // leave the paused buffer untrimmed until the actual bottom (40).
+    for expected in 9..40 {
+        app.handle_key(press(KeyCode::Down)).unwrap();
+        assert!(!app.logs.follow, "must stay paused at row {expected}");
+        assert_eq!(app.logs.view.scroll, expected);
+        assert_eq!(app.logs.view.lines.len(), 80);
+    }
+
+    // Reaching the actual bottom (40) resumes autoscroll, trims back to 50,
+    // and anchors to the post-trim bottom (50 - 40 = 10).
+    app.handle_key(press(KeyCode::Down)).unwrap();
+    assert!(app.logs.follow);
+    assert_eq!(app.logs.view.lines.len(), 50);
+    assert_eq!(app.logs.viewport_rows, 50);
+    assert_eq!(app.logs.view.scroll, 10);
+
+    // Reaching the actual bottom via PageDown and HalfPageDown also stays
+    // paused above the appended lines and resumes + trims once it lands.
+    app.handle_key(press(KeyCode::Up)).unwrap();
+    assert!(!app.logs.follow);
+    assert_eq!(app.logs.view.scroll, 9);
+    app.handle_msg(Msg::LogLines {
+        generation: app.log_gen,
+        lines: (0..30).map(|i| format!("half {i}")).collect(),
+    });
+    assert_eq!(app.logs.view.lines.len(), 80);
+    // HalfPageDown (20 rows): 9 -> 29 < 40 stays paused and untrimmed.
+    app.handle_key(ctrl(KeyCode::Char('d'))).unwrap();
+    assert!(!app.logs.follow);
+    assert_eq!(app.logs.view.scroll, 29);
+    assert_eq!(app.logs.view.lines.len(), 80);
+    // Next HalfPageDown reaches 40 -> resumes and trims.
+    app.handle_key(ctrl(KeyCode::Char('d'))).unwrap();
+    assert!(app.logs.follow);
+    assert_eq!(app.logs.view.lines.len(), 50);
+    assert_eq!(app.logs.view.scroll, 10);
+
+    app.handle_key(press(KeyCode::PageUp)).unwrap();
+    assert!(!app.logs.follow);
+    assert_eq!(app.logs.view.scroll, 0);
+    app.handle_msg(Msg::LogLines {
+        generation: app.log_gen,
+        lines: (0..30).map(|i| format!("page {i}")).collect(),
+    });
+    // PageDown (40 rows): 0 -> 40 reaches actual bottom -> resumes and trims.
+    app.handle_key(press(KeyCode::PageDown)).unwrap();
+    assert!(app.logs.follow);
+    assert_eq!(app.logs.view.lines.len(), 50);
+    assert_eq!(app.logs.view.scroll, 10);
+
+    // Jumping back to the bottom with `G` or toggling follow back on with `s`
+    // anchors scroll so an immediate Down before the next draw keeps follow on.
+    for resume_key in [press(KeyCode::Char('G')), press(KeyCode::Char('s'))] {
+        app.handle_key(press(KeyCode::Char('g'))).unwrap();
+        assert!(!app.logs.follow);
+        assert_eq!(app.logs.view.scroll, 0);
+
+        app.handle_key(resume_key).unwrap();
+        assert!(app.logs.follow);
+        assert_eq!(app.logs.view.scroll, 10);
+        app.handle_key(press(KeyCode::Down)).unwrap();
+        assert!(app.logs.follow);
+        assert_eq!(app.logs.view.scroll, 10);
+    }
+
+    // Buffer shorter than the viewport (`max == 0`): Up pauses, Down resumes.
+    app.logs.clear_lines();
+    app.handle_msg(Msg::LogLines {
+        generation: app.log_gen,
+        lines: (0..10).map(|i| format!("short {i}")).collect(),
+    });
+    app.logs.viewport_rows = 10;
+    app.logs.viewport_h = 40;
+    app.logs.view.scroll = 0;
+    app.logs.follow = true;
+    app.handle_key(press(KeyCode::Up)).unwrap();
+    assert!(!app.logs.follow);
+    app.handle_key(press(KeyCode::Down)).unwrap();
+    assert!(app.logs.follow);
+    assert_eq!(app.logs.view.scroll, 0);
 }
 
 /// A fast wheel-down burst in the log view reaches us as alternate-scroll
@@ -5473,6 +5945,10 @@ async fn rapid_log_wheel_down_clamps_without_leaving_logs() {
     let (mut app, _rx) = test_app();
     app.mode = Mode::Logs;
     app.return_mode = Mode::Table;
+    app.handle_msg(Msg::LogLines {
+        generation: app.log_gen,
+        lines: (0..100).map(|i| format!("line {i}")).collect(),
+    });
     app.logs.follow = true;
     app.logs.view.scroll = 60;
     app.logs.viewport_rows = 100;
@@ -5498,6 +5974,7 @@ async fn rapid_log_wheel_down_clamps_without_leaving_logs() {
         assert!(app.logs.view.scroll <= 60);
     }
     assert_eq!(app.logs.view.scroll, 60);
+    assert!(app.logs.follow);
     assert!(!repair.pending());
 }
 
@@ -6766,6 +7243,7 @@ async fn cursor_row_is_a_lavender_bar_with_base_text() {
     use ratatui::backend::TestBackend;
     use ratatui::style::Modifier;
 
+    let _theme = theme::test_guard();
     let (mut app, _rx) = test_app();
     app.switch_kind("pods");
     for (name, ready, state) in [
@@ -6819,6 +7297,137 @@ async fn cursor_row_is_a_lavender_bar_with_base_text() {
         assert!((hit.x_min..hit.x_max).all(|x| buf[(x, other)].bg != theme::lavender()));
     }
     theme::set_background(false);
+}
+
+#[tokio::test]
+async fn cursor_row_tint_keeps_status_colors_and_filter_highlights() {
+    use crate::theme::{self, CursorStyle};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Modifier;
+
+    let _theme = theme::test_guard();
+    let dir = std::env::temp_dir().join(format!(
+        "sofka-app-cursor-tint-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    write_config(&dir, "[skin]\ncursor = \"tint\"\n");
+
+    let (mut app, _rx) = test_app();
+    app.config = crate::config::ConfigLoader::from_dir(Some(dir.clone()));
+    app.switch_kind("pods");
+    for (name, ready, state) in [
+        ("a-healthy", true, json!({"running": {}})),
+        (
+            "b-broken",
+            false,
+            json!({"waiting": {"reason": "CrashLoopBackOff"}}),
+        ),
+    ] {
+        apply(
+            &mut app,
+            json!({
+                "apiVersion": "v1", "kind": "Pod",
+                "metadata": {"name": name, "namespace": "default"},
+                "status": {
+                    "phase": "Running",
+                    "containerStatuses": [{
+                        "ready": ready, "restartCount": 0, "state": state
+                    }]
+                }
+            }),
+        );
+    }
+
+    // Apply `[skin] cursor = "tint"` through `:reload` via the command palette.
+    app.handle_key(press(KeyCode::Char(':'))).unwrap();
+    for ch in "reload".chars() {
+        app.handle_key(press(KeyCode::Char(ch))).unwrap();
+    }
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert_eq!(theme::cursor_style(), CursorStyle::Tint);
+
+    app.handle_key(press(KeyCode::Down)).unwrap();
+    assert_eq!(
+        app.selected().and_then(|o| o.metadata.name).as_deref(),
+        Some("b-broken")
+    );
+
+    let tint_bg = theme::cursor_row().bg.expect("tinted cursor bg");
+    assert_ne!(tint_bg, theme::lavender());
+    assert_ne!(tint_bg, theme::base());
+
+    for background in [false, true] {
+        theme::set_background(background);
+        let mut term = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let hit = app.table_hit.borrow().clone().unwrap();
+        let buf = term.backend().buffer();
+        let y = (hit.rows_y..hit.rows_y + hit.rows_h)
+            .find(|&y| buf[(hit.x_min, y)].symbol() == "▌")
+            .expect("cursor row marker");
+        assert_eq!(y, hit.rows_y + 1, "background={background}");
+
+        let marker = &buf[(hit.x_min, y)];
+        assert_eq!(marker.fg, theme::lavender(), "background={background}");
+        assert_eq!(marker.bg, tint_bg, "background={background}");
+        assert!(marker.modifier.contains(Modifier::BOLD));
+
+        for x in hit.x_min..hit.x_max {
+            let cell = &buf[(x, y)];
+            assert_eq!(cell.bg, tint_bg, "x={x} background={background}");
+            assert!(cell.modifier.contains(Modifier::BOLD), "x={x}");
+        }
+
+        let row_text: String = (hit.x_min..hit.x_max)
+            .map(|x| buf[(x, y)].symbol())
+            .collect();
+        let name_x = hit.x_min + row_text.find("b-broken").expect("pod name") as u16;
+        assert_eq!(
+            buf[(name_x, y)].fg,
+            theme::red(),
+            "NAME keeps row tint; background={background}"
+        );
+        let status_x = hit.x_min + row_text.find("CrashLoopBackOff").expect("pod status") as u16;
+        assert_eq!(
+            buf[(status_x, y)].fg,
+            theme::red(),
+            "STATUS keeps status badge color; background={background}"
+        );
+
+        let other = hit.rows_y;
+        assert_ne!(buf[(hit.x_min, other)].symbol(), "▌");
+        assert!((hit.x_min..hit.x_max).all(|x| buf[(x, other)].bg != tint_bg));
+    }
+
+    // Filter match highlights stay visible on the cursor row.
+    app.handle_key(press(KeyCode::Char('/'))).unwrap();
+    for ch in "broken".chars() {
+        app.handle_key(press(KeyCode::Char(ch))).unwrap();
+    }
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    let mut term = Terminal::new(TestBackend::new(120, 24)).unwrap();
+    term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    let hit = app.table_hit.borrow().clone().unwrap();
+    let buf = term.backend().buffer();
+    let y = hit.rows_y;
+    let row_text: String = (hit.x_min..hit.x_max)
+        .map(|x| buf[(x, y)].symbol())
+        .collect();
+    let match_x = hit.x_min + row_text.find("broken").expect("filtered pod name") as u16;
+    assert_eq!(buf[(match_x, y)].fg, theme::yellow());
+    assert_eq!(buf[(match_x, y)].bg, tint_bg);
+
+    // Marking the cursor row still uses the solid mark bar.
+    app.handle_key(press(KeyCode::Char(' '))).unwrap();
+    term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    let buf = term.backend().buffer();
+    assert_eq!(buf[(hit.x_min, y)].bg, theme::mark());
+
+    theme::set_background(false);
+    theme::set_cursor_style(CursorStyle::Bar);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[tokio::test]
@@ -7613,6 +8222,7 @@ async fn every_async_result_is_scoped_to_its_own_operation() {
         claim: find,
         deleted: 2,
         failed: Vec::new(),
+        cleaned: Vec::new(),
     });
     assert_eq!(app.flash, "deleting 3 pods…");
 
@@ -7620,6 +8230,7 @@ async fn every_async_result_is_scoped_to_its_own_operation() {
         generation: app.generation,
         claim: find,
         copied: true,
+        osc52: None,
         success: "copied 12 log lines".into(),
         failure: "no clipboard target".into(),
     });
@@ -7718,6 +8329,8 @@ async fn background_status_borrows_the_bar_without_orphaning_an_action() {
     assert_eq!(app.flash, "scaled web → 3");
 
     let claim = app.claim_status("draining node-1…");
+    app.notify_tasks
+        .insert("pods/default/web".into(), tokio::spawn(async {}));
     app.handle_msg(Msg::Notify {
         epoch: app.notify_epoch,
         id: "pods/default/web".into(),
@@ -8312,43 +8925,80 @@ async fn argocd_menu_sync_now() {
 
 type PatchLog = Arc<std::sync::Mutex<Vec<Value>>>;
 
-/// An ArgoCD Applications view whose client records every PATCH (path and
-/// body) and answers it with the patched Application.
-fn argocd_patch_app(names: &[&str]) -> (App, Receiver<Msg>, PatchLog) {
+/// An ArgoCD Applications view whose client serves GET from the live map,
+/// records every PATCH (path and body), and answers it with the patched
+/// Application.
+fn argocd_patch_app_with(apps: Vec<Value>) -> (App, Receiver<Msg>, PatchLog, MockObjectStore) {
     use http_body_util::BodyExt;
     let (mut app, rx) = test_app();
     app.switch_kind("applications");
-    for name in names {
-        apply(&mut app, argocd_app(name));
+    let mut store_map = HashMap::new();
+    for a in apps {
+        let name = a["metadata"]["name"].as_str().unwrap().to_string();
+        store_map.insert(name, a.clone());
+        apply(&mut app, a);
     }
+    let store: MockObjectStore = Arc::new(std::sync::Mutex::new(store_map));
     let log = PatchLog::default();
     let shared = log.clone();
+    let store_ref = store.clone();
     app.cluster.client = kube::Client::new(
         tower::service_fn(move |request: http::Request<kube::client::Body>| {
             let shared = shared.clone();
+            let store_ref = store_ref.clone();
             async move {
-                let method = request.method().to_string();
+                let method = request.method().clone();
                 let path = request.uri().path().to_string();
+                let name = path.rsplit('/').next().unwrap().to_string();
                 let body = request.into_body().collect().await.unwrap().to_bytes();
-                let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                assert_eq!(method, "PATCH", "unexpected request: {method} {path}");
-                shared
-                    .lock()
-                    .unwrap()
-                    .push(json!({"path": path, "body": body}));
-                let name = path.rsplit('/').next().unwrap();
-                let response = argocd_app(name).to_string();
+                let (status, response) = match method {
+                    http::Method::GET => store_ref
+                        .lock()
+                        .unwrap()
+                        .get(&name)
+                        .cloned()
+                        .map(|v| (200, v))
+                        .unwrap_or_else(|| {
+                            (
+                                404,
+                                json!({"apiVersion":"v1","kind":"Status","status":"Failure",
+                                       "message":"not found","reason":"NotFound","code":404}),
+                            )
+                        }),
+                    http::Method::PATCH => {
+                        let patch: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        shared
+                            .lock()
+                            .unwrap()
+                            .push(json!({"path": path, "body": patch.clone()}));
+                        let mut map = store_ref.lock().unwrap();
+                        if let Some(obj) = map.get_mut(&name) {
+                            json_merge_patch(obj, &patch);
+                            (200, obj.clone())
+                        } else {
+                            (200, argocd_app(&name))
+                        }
+                    }
+                    other => panic!("unexpected request: {other} {path}"),
+                };
                 Ok::<_, std::convert::Infallible>(
                     http::Response::builder()
-                        .status(200)
+                        .status(status)
                         .header("content-type", "application/json")
-                        .body(kube::client::Body::from(response.into_bytes()))
+                        .body(kube::client::Body::from(response.to_string().into_bytes()))
                         .unwrap(),
                 )
             }
         }),
         "default",
     );
+    (app, rx, log, store)
+}
+
+/// An ArgoCD Applications view whose client serves GET and records every PATCH
+/// (path and body) for default Applications named `names`.
+fn argocd_patch_app(names: &[&str]) -> (App, Receiver<Msg>, PatchLog) {
+    let (app, rx, log, _) = argocd_patch_app_with(names.iter().map(|n| argocd_app(n)).collect());
     (app, rx, log)
 }
 
@@ -8399,7 +9049,7 @@ async fn argocd_menu_sync_with_prune_patches_after_confirmation() {
     );
     assert_eq!(
         log[0]["body"],
-        json!({"operation": {"sync": {"prune": true}}})
+        json!({"operation": {"initiatedBy": {"username": "sofka"}, "sync": {"prune": true}}})
     );
     assert!(
         app.journal
@@ -8423,8 +9073,502 @@ async fn argocd_menu_sync_now_patches_without_prune() {
     assert_eq!(log.len(), 1);
     assert_eq!(
         log[0]["body"],
-        json!({"operation": {"sync": {"prune": false}}})
+        json!({"operation": {"initiatedBy": {"username": "sofka"}, "sync": {"prune": false}}})
     );
+}
+
+#[tokio::test]
+async fn argocd_menu_sync_now_carries_spec_sync_options_and_retry() {
+    let mut guestbook = argocd_app("guestbook");
+    guestbook["spec"]["syncPolicy"] = json!({
+        "syncOptions": ["CreateNamespace=true", "ServerSideApply=true"],
+        "retry": {
+            "limit": 3,
+            "backoff": {"duration": "5s", "factor": 2, "maxDuration": "3m"}
+        }
+    });
+    let (mut app, mut rx, log, _) = argocd_patch_app_with(vec![guestbook]);
+
+    open_argocd_menu_item(&mut app, "Sync now");
+    assert_eq!(app.mode, Mode::Table);
+    drain_until(&mut app, &mut rx, |app| {
+        app.flash.contains("sync requested: guestbook")
+    })
+    .await;
+    assert!(!app.flash_err, "{}", app.flash);
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(
+        log[0]["body"],
+        json!({
+            "operation": {
+                "initiatedBy": {"username": "sofka"},
+                "sync": {
+                    "prune": false,
+                    "syncOptions": ["CreateNamespace=true", "ServerSideApply=true"]
+                },
+                "retry": {
+                    "limit": 3,
+                    "backoff": {"duration": "5s", "factor": 2, "maxDuration": "3m"}
+                }
+            }
+        })
+    );
+}
+
+#[tokio::test]
+async fn argocd_menu_sync_with_prune_carries_spec_sync_options_and_retry() {
+    let mut guestbook = argocd_app("guestbook");
+    guestbook["spec"]["syncPolicy"] = json!({
+        "syncOptions": ["CreateNamespace=true", "PruneLast=true"],
+        "retry": {"limit": 5}
+    });
+    let (mut app, mut rx, log, _) = argocd_patch_app_with(vec![guestbook]);
+
+    open_argocd_menu_item(&mut app, "Sync with prune");
+    assert_eq!(app.mode, Mode::Confirm);
+    app.handle_key(press(KeyCode::Char('y'))).unwrap();
+    drain_until(&mut app, &mut rx, |app| {
+        app.flash.contains("sync with prune requested: guestbook")
+    })
+    .await;
+    assert!(!app.flash_err, "{}", app.flash);
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(
+        log[0]["body"],
+        json!({
+            "operation": {
+                "initiatedBy": {"username": "sofka"},
+                "sync": {
+                    "prune": true,
+                    "syncOptions": ["CreateNamespace=true", "PruneLast=true"]
+                },
+                "retry": {"limit": 5}
+            }
+        })
+    );
+}
+
+#[tokio::test]
+async fn argocd_bulk_sync_uses_each_applications_own_sync_policy() {
+    let mut guestbook = argocd_app("guestbook");
+    guestbook["spec"]["syncPolicy"] = json!({
+        "syncOptions": ["CreateNamespace=true"],
+        "retry": {"limit": 3}
+    });
+    let mut frontend = argocd_app("frontend");
+    frontend["spec"]["syncPolicy"] = json!({
+        "syncOptions": ["ServerSideApply=true"]
+    });
+    let backend = argocd_app("backend");
+    let (mut app, mut rx, log, _) = argocd_patch_app_with(vec![guestbook, frontend, backend]);
+    app.marked.insert("argocd/guestbook".into());
+    app.marked.insert("argocd/frontend".into());
+
+    open_argocd_menu_item(&mut app, "Sync now");
+    drain_until(&mut app, &mut rx, |app| {
+        app.flash.contains("sync requested: 2 applications")
+    })
+    .await;
+    assert!(!app.flash_err, "{}", app.flash);
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 2);
+    let by_name: HashMap<&str, &Value> = log
+        .iter()
+        .map(|entry| {
+            let name = entry["path"].as_str().unwrap().rsplit('/').next().unwrap();
+            (name, &entry["body"])
+        })
+        .collect();
+    assert_eq!(
+        by_name["guestbook"],
+        &json!({
+            "operation": {
+                "initiatedBy": {"username": "sofka"},
+                "sync": {"prune": false, "syncOptions": ["CreateNamespace=true"]},
+                "retry": {"limit": 3}
+            }
+        })
+    );
+    assert_eq!(
+        by_name["frontend"],
+        &json!({
+            "operation": {
+                "initiatedBy": {"username": "sofka"},
+                "sync": {"prune": false, "syncOptions": ["ServerSideApply=true"]}
+            }
+        })
+    );
+}
+
+#[tokio::test]
+async fn argocd_sync_reads_live_spec_from_server_not_stale_watch_cache() {
+    let (mut app, mut rx, log, store) = argocd_patch_app_with(vec![argocd_app("guestbook")]);
+    // Update the live object on the mock server after the table watch saw it.
+    store.lock().unwrap().get_mut("guestbook").unwrap()["spec"]["syncPolicy"] = json!({
+        "syncOptions": ["SkipDryRunOnMissingResource=true"],
+        "retry": {"limit": 2}
+    });
+
+    open_argocd_menu_item(&mut app, "Sync now");
+    drain_until(&mut app, &mut rx, |app| {
+        app.flash.contains("sync requested: guestbook")
+    })
+    .await;
+    assert!(!app.flash_err, "{}", app.flash);
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(
+        log[0]["body"],
+        json!({
+            "operation": {
+                "initiatedBy": {"username": "sofka"},
+                "sync": {
+                    "prune": false,
+                    "syncOptions": ["SkipDryRunOnMissingResource=true"]
+                },
+                "retry": {"limit": 2}
+            }
+        })
+    );
+}
+
+#[tokio::test]
+async fn argocd_sync_reports_error_when_get_fails() {
+    let (mut app, mut rx, log, store) = argocd_patch_app_with(vec![argocd_app("guestbook")]);
+    store.lock().unwrap().remove("guestbook");
+
+    open_argocd_menu_item(&mut app, "Sync now");
+    drain_until(&mut app, &mut rx, |app| {
+        app.flash.contains("sync guestbook failed")
+    })
+    .await;
+    assert!(app.flash_err, "{}", app.flash);
+    assert!(log.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn argocd_sync_refuses_an_application_with_an_operation_in_progress() {
+    let (mut app, mut rx, log, store) = argocd_patch_app_with(vec![argocd_app("guestbook")]);
+    // Someone else started a sync after the table watch saw the Application.
+    store.lock().unwrap().get_mut("guestbook").unwrap()["operation"] =
+        json!({"sync": {"prune": true}});
+
+    open_argocd_menu_item(&mut app, "Sync now");
+    drain_until(&mut app, &mut rx, |app| {
+        app.flash.contains("sync guestbook failed")
+    })
+    .await;
+    assert!(app.flash_err, "{}", app.flash);
+    assert!(
+        app.flash
+            .contains("another operation is already in progress"),
+        "{}",
+        app.flash
+    );
+    assert!(log.lock().unwrap().is_empty());
+    assert_eq!(
+        store.lock().unwrap()["guestbook"]["operation"],
+        json!({"sync": {"prune": true}}),
+        "the pending operation is left alone"
+    );
+}
+
+#[tokio::test]
+async fn argocd_sync_with_prune_refuses_an_application_with_an_operation_in_progress() {
+    let mut guestbook = argocd_app("guestbook");
+    guestbook["operation"] = json!({"sync": {"prune": false}});
+    let (mut app, mut rx, log, _) = argocd_patch_app_with(vec![guestbook]);
+
+    open_argocd_menu_item(&mut app, "Sync with prune");
+    assert_eq!(app.mode, Mode::Confirm);
+    app.handle_key(press(KeyCode::Char('y'))).unwrap();
+    drain_until(&mut app, &mut rx, |app| {
+        app.flash.contains("sync with prune guestbook failed")
+    })
+    .await;
+    assert!(app.flash_err, "{}", app.flash);
+    assert!(
+        app.flash
+            .contains("another operation is already in progress"),
+        "{}",
+        app.flash
+    );
+    assert!(log.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn argocd_bulk_sync_skips_applications_with_an_operation_in_progress() {
+    let mut busy = argocd_app("busy");
+    busy["operation"] = json!({"sync": {"prune": false}});
+    let (mut app, mut rx, log, _) = argocd_patch_app_with(vec![argocd_app("guestbook"), busy]);
+    app.marked.insert("argocd/guestbook".into());
+    app.marked.insert("argocd/busy".into());
+
+    open_argocd_menu_item(&mut app, "Sync now");
+    drain_until(&mut app, &mut rx, |app| {
+        app.flash.contains("sync busy failed")
+    })
+    .await;
+    assert!(app.flash_err, "{}", app.flash);
+    assert!(
+        app.flash
+            .contains("another operation is already in progress"),
+        "{}",
+        app.flash
+    );
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 1, "the idle Application still syncs");
+    assert!(
+        log[0]["path"].as_str().unwrap().ends_with("/guestbook"),
+        "{}",
+        log[0]["path"]
+    );
+}
+
+#[tokio::test]
+async fn argocd_sync_retries_on_conflict_and_uses_updated_sync_policy() {
+    use http_body_util::BodyExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (mut app, mut rx) = test_app();
+    app.switch_kind("applications");
+    let mut initial = argocd_app("guestbook");
+    initial["metadata"]["resourceVersion"] = json!("1");
+    initial["spec"]["syncPolicy"] = json!({
+        "syncOptions": ["CreateNamespace=true", "ServerSideApply=true"],
+        "retry": {"limit": 5}
+    });
+    apply(&mut app, initial.clone());
+
+    let live = Arc::new(std::sync::Mutex::new(initial));
+    let gets = Arc::new(AtomicUsize::new(0));
+    let log = PatchLog::default();
+    let live_ref = live.clone();
+    let gets_ref = gets.clone();
+    let log_ref = log.clone();
+    app.cluster.client = kube::Client::new(
+        tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let live_ref = live_ref.clone();
+            let gets_ref = gets_ref.clone();
+            let log_ref = log_ref.clone();
+            async move {
+                let method = request.method().clone();
+                let path = request.uri().path().to_string();
+                let body = request.into_body().collect().await.unwrap().to_bytes();
+                let (status, response) = match method {
+                    http::Method::GET => {
+                        let count = gets_ref.fetch_add(1, Ordering::SeqCst);
+                        let mut guard = live_ref.lock().unwrap();
+                        let snapshot = guard.clone();
+                        if count == 0 {
+                            // Another actor updates syncPolicy between GET and PATCH.
+                            guard["metadata"]["resourceVersion"] = json!("2");
+                            guard["spec"]["syncPolicy"] = json!({
+                                "syncOptions": ["CreateNamespace=true"]
+                            });
+                        }
+                        (200, snapshot)
+                    }
+                    http::Method::PATCH => {
+                        let patch: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        log_ref
+                            .lock()
+                            .unwrap()
+                            .push(json!({"path": path, "body": patch.clone()}));
+                        let mut guard = live_ref.lock().unwrap();
+                        let patch_rv = patch
+                            .pointer("/metadata/resourceVersion")
+                            .and_then(Value::as_str);
+                        let live_rv = guard
+                            .pointer("/metadata/resourceVersion")
+                            .and_then(Value::as_str);
+                        if patch_rv != live_rv {
+                            (
+                                409,
+                                json!({
+                                    "apiVersion": "v1",
+                                    "kind": "Status",
+                                    "status": "Failure",
+                                    "message": "Operation cannot be fulfilled on applications.argoproj.io \"guestbook\": the object has been modified",
+                                    "reason": "Conflict",
+                                    "code": 409
+                                }),
+                            )
+                        } else {
+                            json_merge_patch(&mut guard, &patch);
+                            (200, guard.clone())
+                        }
+                    }
+                    other => panic!("unexpected request: {other} {path}"),
+                };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(status)
+                        .header("content-type", "application/json")
+                        .body(kube::client::Body::from(response.to_string().into_bytes()))
+                        .unwrap(),
+                )
+            }
+        }),
+        "default",
+    );
+
+    open_argocd_menu_item(&mut app, "Sync now");
+    drain_until(&mut app, &mut rx, |app| {
+        app.flash.contains("sync requested: guestbook")
+    })
+    .await;
+    assert!(!app.flash_err, "{}", app.flash);
+    assert_eq!(gets.load(Ordering::SeqCst), 2);
+
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0]["body"]["metadata"]["resourceVersion"], json!("1"));
+    assert_eq!(
+        log[1]["body"],
+        json!({
+            "metadata": {"resourceVersion": "2"},
+            "operation": {
+                "initiatedBy": {"username": "sofka"},
+                "sync": {
+                    "prune": false,
+                    "syncOptions": ["CreateNamespace=true"]
+                }
+            }
+        })
+    );
+    let final_obj = live.lock().unwrap();
+    assert_eq!(
+        final_obj["operation"],
+        json!({
+            "initiatedBy": {"username": "sofka"},
+            "sync": {"prune": false, "syncOptions": ["CreateNamespace=true"]}
+        })
+    );
+}
+
+#[tokio::test]
+async fn argocd_sync_reports_error_when_conflicts_exhaust_retries() {
+    use http_body_util::BodyExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (mut app, mut rx) = test_app();
+    app.switch_kind("applications");
+    let mut initial = argocd_app("guestbook");
+    initial["metadata"]["resourceVersion"] = json!("1");
+    apply(&mut app, initial);
+
+    let rv = Arc::new(AtomicUsize::new(1));
+    let patches = Arc::new(AtomicUsize::new(0));
+    let rv_ref = rv.clone();
+    let patches_ref = patches.clone();
+    app.cluster.client = kube::Client::new(
+        tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let rv_ref = rv_ref.clone();
+            let patches_ref = patches_ref.clone();
+            async move {
+                let method = request.method().clone();
+                let _ = request.into_body().collect().await.unwrap();
+                let (status, response) = match method {
+                    http::Method::GET => {
+                        let current = rv_ref.fetch_add(1, Ordering::SeqCst);
+                        let mut obj = argocd_app("guestbook");
+                        obj["metadata"]["resourceVersion"] = json!(current.to_string());
+                        (200, obj)
+                    }
+                    http::Method::PATCH => {
+                        patches_ref.fetch_add(1, Ordering::SeqCst);
+                        (
+                            409,
+                            json!({
+                                "apiVersion": "v1",
+                                "kind": "Status",
+                                "status": "Failure",
+                                "message": "the object has been modified",
+                                "reason": "Conflict",
+                                "code": 409
+                            }),
+                        )
+                    }
+                    other => panic!("unexpected {other}"),
+                };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(status)
+                        .header("content-type", "application/json")
+                        .body(kube::client::Body::from(response.to_string().into_bytes()))
+                        .unwrap(),
+                )
+            }
+        }),
+        "default",
+    );
+
+    open_argocd_menu_item(&mut app, "Sync now");
+    drain_until(&mut app, &mut rx, |app| {
+        app.flash.contains("sync guestbook failed")
+    })
+    .await;
+    assert!(app.flash_err, "{}", app.flash);
+    assert_eq!(patches.load(Ordering::SeqCst), 5);
+}
+
+#[tokio::test]
+async fn argocd_sync_does_not_retry_non_conflict_patch_errors() {
+    use http_body_util::BodyExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (mut app, mut rx) = test_app();
+    app.switch_kind("applications");
+    apply(&mut app, argocd_app("guestbook"));
+
+    let patches = Arc::new(AtomicUsize::new(0));
+    let patches_ref = patches.clone();
+    app.cluster.client = kube::Client::new(
+        tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let patches_ref = patches_ref.clone();
+            async move {
+                let method = request.method().clone();
+                let _ = request.into_body().collect().await.unwrap();
+                let (status, response) = match method {
+                    http::Method::GET => (200, argocd_app("guestbook")),
+                    http::Method::PATCH => {
+                        patches_ref.fetch_add(1, Ordering::SeqCst);
+                        (
+                            403,
+                            json!({
+                                "apiVersion": "v1",
+                                "kind": "Status",
+                                "status": "Failure",
+                                "message": "forbidden",
+                                "reason": "Forbidden",
+                                "code": 403
+                            }),
+                        )
+                    }
+                    other => panic!("unexpected {other}"),
+                };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(status)
+                        .header("content-type", "application/json")
+                        .body(kube::client::Body::from(response.to_string().into_bytes()))
+                        .unwrap(),
+                )
+            }
+        }),
+        "default",
+    );
+
+    open_argocd_menu_item(&mut app, "Sync now");
+    drain_until(&mut app, &mut rx, |app| {
+        app.flash.contains("sync guestbook failed")
+    })
+    .await;
+    assert!(app.flash_err, "{}", app.flash);
+    assert_eq!(patches.load(Ordering::SeqCst), 1);
 }
 
 /// The SYNC cell of the first Application row.
@@ -8570,10 +9714,8 @@ async fn argocd_sync_with_prune_patches_every_marked_application() {
         .collect();
     paths.sort();
     assert_eq!(paths, ["frontend", "guestbook"]);
-    assert!(
-        log.iter()
-            .all(|r| r["body"] == json!({"operation": {"sync": {"prune": true}}}))
-    );
+    assert!(log.iter().all(|r| r["body"]
+        == json!({"operation": {"initiatedBy": {"username": "sofka"}, "sync": {"prune": true}}})));
 }
 
 #[tokio::test]
@@ -8659,7 +9801,7 @@ async fn argocd_sync_with_prune_typed_confirmation() {
     assert_eq!(log.len(), 1);
     assert_eq!(
         log[0]["body"],
-        json!({"operation": {"sync": {"prune": true}}})
+        json!({"operation": {"initiatedBy": {"username": "sofka"}, "sync": {"prune": true}}})
     );
 }
 
@@ -8811,7 +9953,7 @@ fn argocd_appset_suspend_stashes_and_sets_create_only() {
 }
 
 #[test]
-fn argocd_appset_suspend_defaults_stash_to_sync_when_absent() {
+fn argocd_appset_suspend_stashes_null_when_absent_so_resume_does_not_escalate() {
     let mut o = obj(argocd_appset("guestbook-set"));
     if let Some(v) = o.data.pointer_mut("/spec/syncPolicy") {
         v.as_object_mut().unwrap().remove("applicationsSync");
@@ -8829,7 +9971,7 @@ fn argocd_appset_suspend_defaults_stash_to_sync_when_absent() {
         .decode(stash)
         .unwrap();
     let restored: Value = serde_json::from_slice(&decoded).unwrap();
-    assert_eq!(restored, json!("sync"));
+    assert_eq!(restored, json!(null));
 }
 
 #[test]
@@ -8854,48 +9996,127 @@ fn argocd_appset_resume_restores_from_annotation() {
 }
 
 #[test]
-fn argocd_appset_resume_without_annotation_defaults_to_sync() {
+fn argocd_appset_resume_without_annotation_clears_override_without_escalating() {
     let o = obj(argocd_appset("guestbook-set"));
     let p = argocd_appset_suspend_patch(&o, false);
-    assert_eq!(p["spec"]["syncPolicy"]["applicationsSync"], json!("sync"));
+    assert_eq!(p["spec"]["syncPolicy"]["applicationsSync"], json!(null));
     assert!(p["metadata"].is_null() || p["metadata"]["annotations"].is_null());
 }
 
 #[test]
 fn argocd_sync_patch_sets_operation() {
-    let p = argocd_sync_patch(false);
-    assert_eq!(p, json!({"operation": {"sync": {"prune": false}}}));
-    let p = argocd_sync_patch(true);
-    assert_eq!(p, json!({"operation": {"sync": {"prune": true}}}));
-}
-
-/// RFC 7386 JSON merge patch, the semantics the API server applies to
-/// `Patch::Merge`.
-fn merge_patch(target: &mut Value, patch: &Value) {
-    let Some(fields) = patch.as_object() else {
-        *target = patch.clone();
-        return;
-    };
-    if !target.is_object() {
-        *target = json!({});
-    }
-    let map = target.as_object_mut().unwrap();
-    for (key, value) in fields {
-        if value.is_null() {
-            map.remove(key);
-        } else {
-            merge_patch(map.entry(key.clone()).or_insert(Value::Null), value);
-        }
-    }
+    let o = obj(argocd_app("guestbook"));
+    let p = argocd_sync_patch(&o, false, &[]).unwrap();
+    assert_eq!(
+        p,
+        json!({"operation": {"initiatedBy": {"username": "sofka"}, "sync": {"prune": false}}})
+    );
+    let p = argocd_sync_patch(&o, true, &[]).unwrap();
+    assert_eq!(
+        p,
+        json!({"operation": {"initiatedBy": {"username": "sofka"}, "sync": {"prune": true}}})
+    );
 }
 
 #[test]
-fn argocd_plain_sync_clears_a_pending_prune() {
+fn argocd_sync_patch_ignores_empty_sync_options_and_retry() {
+    let mut raw = argocd_app("guestbook");
+    raw["spec"]["syncPolicy"] = json!({"syncOptions": [], "retry": {}});
+    let o = obj(raw);
+    assert_eq!(
+        argocd_sync_patch(&o, false, &[]).unwrap(),
+        json!({"operation": {"initiatedBy": {"username": "sofka"}, "sync": {"prune": false}}})
+    );
+}
+
+#[test]
+fn argocd_sync_patch_pins_resource_version_when_present() {
+    let mut raw = argocd_app("guestbook");
+    raw["metadata"]["resourceVersion"] = json!("42");
+    assert_eq!(
+        argocd_sync_patch(&obj(raw), false, &[]).unwrap(),
+        json!({
+            "metadata": {"resourceVersion": "42"},
+            "operation": {"initiatedBy": {"username": "sofka"}, "sync": {"prune": false}}
+        })
+    );
+
+    let mut empty_rv = argocd_app("guestbook");
+    empty_rv["metadata"]["resourceVersion"] = json!("");
+    assert_eq!(
+        argocd_sync_patch(&obj(empty_rv), false, &[]).unwrap(),
+        json!({"operation": {"initiatedBy": {"username": "sofka"}, "sync": {"prune": false}}})
+    );
+}
+
+#[test]
+fn argocd_sync_patch_refuses_while_an_operation_is_pending() {
+    let mut raw = argocd_app("guestbook");
+    raw["operation"] = json!({"sync": {"prune": true}});
+    let o = obj(raw);
+    assert_eq!(
+        argocd_sync_patch(&o, false, &[]),
+        Err(ARGOCD_OPERATION_IN_PROGRESS)
+    );
+    assert_eq!(
+        argocd_sync_patch(&o, true, &[]),
+        Err(ARGOCD_OPERATION_IN_PROGRESS)
+    );
+
+    // A cleared operation (`null`) no longer blocks a new sync.
+    let mut done = argocd_app("guestbook");
+    done["operation"] = Value::Null;
+    assert!(argocd_sync_patch(&obj(done), false, &[]).is_ok());
+}
+
+#[test]
+fn argocd_sync_patch_writes_selective_resources() {
     let mut app = argocd_app("guestbook");
-    merge_patch(&mut app, &argocd_sync_patch(true));
-    assert_eq!(app["operation"]["sync"]["prune"], json!(true));
-    merge_patch(&mut app, &argocd_sync_patch(false));
-    assert_eq!(app["operation"]["sync"]["prune"], json!(false));
+    app["metadata"]["resourceVersion"] = json!("77");
+    app["spec"]["syncPolicy"] = json!({
+        "syncOptions": ["CreateNamespace=true"],
+        "retry": {"limit": 2}
+    });
+    let resources = vec![
+        crate::argocd::ResourceRef {
+            group: "apps".into(),
+            kind: "Deployment".into(),
+            namespace: "prod".into(),
+            name: "web".into(),
+        },
+        crate::argocd::ResourceRef {
+            group: String::new(),
+            kind: "ConfigMap".into(),
+            namespace: "prod".into(),
+            name: "cfg".into(),
+        },
+        crate::argocd::ResourceRef {
+            group: "rbac.authorization.k8s.io".into(),
+            kind: "ClusterRole".into(),
+            namespace: String::new(),
+            name: "reader".into(),
+        },
+    ];
+
+    assert_eq!(
+        argocd_sync_patch(&obj(app), true, &resources).unwrap(),
+        json!({
+            "metadata": {"resourceVersion": "77"},
+            "operation": {
+                "initiatedBy": {"username": "sofka"},
+                "sync": {
+                    "prune": true,
+                    "syncOptions": ["CreateNamespace=true"],
+                    "resources": [
+                        {"group": "apps", "kind": "Deployment", "name": "web", "namespace": "prod"},
+                        {"kind": "ConfigMap", "name": "cfg", "namespace": "prod"},
+                        {"group": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "reader"}
+                    ]
+                },
+                "retry": {"limit": 2}
+            }
+        })
+    );
 }
 
 fn argocd_appset(name: &str) -> serde_json::Value {
@@ -9568,14 +10789,40 @@ fn event_lines_show_core_event_fields() {
     assert!(lines[1].contains("4"));
 }
 
-fn spawn_test_child(argv0: &str, arg: &str) -> tokio::process::Child {
-    tokio::process::Command::new(argv0)
-        .arg(arg)
-        .stdin(std::process::Stdio::null())
+fn spawn_sleep_child() -> tokio::process::Child {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut cmd = tokio::process::Command::new("ping");
+        cmd.args(["-n", "31", "127.0.0.1"]);
+        cmd
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut cmd = tokio::process::Command::new("sleep");
+        cmd.arg("30");
+        cmd
+    };
+    cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .unwrap_or_else(|e| panic!("spawn `{argv0} {arg}` for test: {e}"))
+        .expect("spawn sleep child for test")
+}
+
+fn spawn_exit_zero_child() -> tokio::process::Child {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut cmd = tokio::process::Command::new("cmd");
+        cmd.args(["/C", "exit", "0"]);
+        cmd
+    };
+    #[cfg(not(windows))]
+    let mut cmd = tokio::process::Command::new("true");
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn exit-zero child for test")
 }
 
 #[tokio::test]
@@ -9588,7 +10835,7 @@ async fn stopping_a_forward_kills_only_that_one() {
         ns: "default".into(),
         target: "pod/a".into(),
         ports: "8080:80".into(),
-        child: spawn_test_child("sleep", "30"),
+        child: spawn_sleep_child(),
     });
     app.port_forwards.push(PortForward {
         context: app.cluster.context.clone(),
@@ -9597,7 +10844,7 @@ async fn stopping_a_forward_kills_only_that_one() {
         ns: "default".into(),
         target: "pod/b".into(),
         ports: "8081:81".into(),
-        child: spawn_test_child("sleep", "30"),
+        child: spawn_sleep_child(),
     });
     app.pf_state.select(Some(0));
     app.mode = Mode::PortForwards;
@@ -9616,7 +10863,7 @@ async fn stopping_a_forward_kills_only_that_one() {
 #[tokio::test]
 async fn reap_drops_exited_forwards_and_flashes() {
     let (mut app, _rx) = test_app();
-    let mut child = spawn_test_child("true", "");
+    let mut child = spawn_exit_zero_child();
     child.wait().await.unwrap(); // let it exit before reaping
     app.port_forwards.push(PortForward {
         context: app.cluster.context.clone(),
@@ -9859,6 +11106,7 @@ async fn stale_clipboard_result_is_dropped() {
         generation: stale,
         claim,
         copied: false,
+        osc52: None,
         success: "copied stale".into(),
         failure: "stale failed".into(),
     });
@@ -9869,6 +11117,7 @@ async fn stale_clipboard_result_is_dropped() {
         generation: app.generation,
         claim,
         copied: true,
+        osc52: None,
         success: "copied current".into(),
         failure: "current failed".into(),
     });
@@ -13617,26 +14866,32 @@ async fn transfer_menu_chains_download_prompts() {
 #[tokio::test]
 async fn transfer_argv_pins_context_and_direction() {
     let (app, _rx) = test_app();
-    let argv = app.cp_argv(
-        "default",
-        "p",
-        Some("sidecar"),
-        false,
-        "/var/log/app.log",
-        "app.log",
-    );
+    let argv = app
+        .cp_argv(
+            "default",
+            "p",
+            Some("sidecar"),
+            false,
+            "/var/log/app.log",
+            "app.log",
+        )
+        .unwrap();
     assert_eq!(&argv[..3], ["kubectl", "--context", "test"]);
     assert_eq!(argv[3], "cp");
     let n = argv.iter().position(|a| a == "-n").unwrap();
     assert_eq!(argv[n + 1], "default");
     let c = argv.iter().position(|a| a == "-c").unwrap();
     assert_eq!(argv[c + 1], "sidecar");
+    assert_eq!(argv[argv.len() - 3], "--");
     // Download: remote source, local destination.
     assert_eq!(argv[argv.len() - 2], "p:/var/log/app.log");
     assert_eq!(argv[argv.len() - 1], "app.log");
 
     // Upload flips the direction (and no -c without a container pin).
-    let argv = app.cp_argv("default", "p", None, true, "notes.txt", "/tmp/notes.txt");
+    let argv = app
+        .cp_argv("default", "p", None, true, "notes.txt", "/tmp/notes.txt")
+        .unwrap();
+    assert_eq!(argv[argv.len() - 3], "--");
     assert_eq!(argv[argv.len() - 2], "notes.txt");
     assert_eq!(argv[argv.len() - 1], "p:/tmp/notes.txt");
     assert!(!argv.contains(&"-c".to_string()));
@@ -14163,7 +15418,13 @@ fn drainable_pod_skips_daemonset_mirror_and_completed_pods() {
     assert!(!drainable_pod(&pod(json!({
         "metadata": {
             "name": "ds",
-            "ownerReferences": [{"kind": "DaemonSet", "name": "agent", "uid": "ds"}]
+            "ownerReferences": [{
+                "apiVersion": "apps/v1",
+                "kind": "DaemonSet",
+                "name": "agent",
+                "uid": "ds",
+                "controller": true
+            }]
         },
         "status": {"phase": "Running"}
     }))));
@@ -16311,9 +17572,19 @@ async fn node_debug_previews_host_access_then_launches_debug_pod() {
     assert!(argv.iter().any(|a| a == "--image=busybox:latest"));
     assert!(argv.iter().any(|a| a == "--profile=sysadmin"));
     assert!(argv.iter().any(|a| a == "kube-system"));
+    let c_idx = argv
+        .iter()
+        .position(|a| a == "-c")
+        .expect("unique -c container");
+    let container = argv[c_idx + 1].clone();
+    assert!(container.starts_with("sofka-dbg-"), "{container}");
     assert_eq!(
         app.launched_node_debuggers,
-        vec![("kube-system".into(), "node-a".into())]
+        vec![LaunchedNodeDebugger {
+            namespace: "kube-system".into(),
+            node: "node-a".into(),
+            container,
+        }]
     );
     assert!(
         app.journal.lines().iter().any(|l| l.contains("node-debug")),
@@ -16350,7 +17621,11 @@ async fn debug_clean_without_launches_warns() {
 #[tokio::test]
 async fn debug_clean_confirms_when_debuggers_were_launched() {
     let (mut app, _rx) = app_with_node();
-    app.launched_node_debuggers = vec![("default".into(), "node-a".into())];
+    app.launched_node_debuggers = vec![LaunchedNodeDebugger {
+        namespace: "default".into(),
+        node: "node-a".into(),
+        container: "sofka-dbg-test".into(),
+    }];
     app.request_debug_cleanup();
     assert_eq!(app.mode, Mode::Confirm);
     assert!(
@@ -16664,6 +17939,7 @@ async fn imported_shell_plugin_keeps_unquoted_values_in_one_argument() {
 
 #[tokio::test]
 async fn plugin_skin_placeholder_follows_skin_switch() {
+    let _theme = crate::theme::test_guard();
     let (mut app, _rx) = test_app();
     app.switch_kind("pods");
     apply(
@@ -17526,6 +18802,7 @@ async fn expired_sso_keeps_context_picker_usable() {
         .unwrap(),
     );
     let error = crate::k8s::build_client(config, false, false)
+        .await
         .err()
         .unwrap();
     let (mut app, _rx) = test_app();
@@ -17572,10 +18849,12 @@ printf '%s' '{"apiVersion":"client.authentication.k8s.io/v1","kind":"ExecCredent
             }))
             .unwrap(),
         );
-        let client = crate::k8s::build_client(config, false, false).unwrap();
+        let client = crate::k8s::build_client(config, false, false)
+            .await
+            .unwrap();
         std::fs::write(
             &marker,
-            format!("{provider_error}: private-provider-output"),
+            format!("{provider_error}: token=private-provider-output"),
         )
         .unwrap();
         let ar = kube::discovery::ApiResource::from_gvk(&kube::core::GroupVersionKind::gvk(
@@ -22095,6 +23374,7 @@ async fn reload_merges_and_removes_inline_plugins_through_the_palette() {
 
 #[tokio::test]
 async fn reload_applies_config_changes_live() {
+    let _theme = crate::theme::test_guard();
     let dir = std::env::temp_dir().join(format!("sofka-app-reload-ok-{}", std::process::id()));
     write_config(&dir, "[aliases]\ndep = \"deployments\"\n");
     let (mut app, _rx) = test_app();
@@ -22274,7 +23554,7 @@ async fn reload_reports_skin_validation_warnings() {
     let dir = std::env::temp_dir().join(format!("sofka-app-reload-skin-{}", std::process::id()));
     write_config(
         &dir,
-        "[skin]\nname = \"no-such-skin\"\n[skin.colors]\ngreen = \"zzz\"\n",
+        "[skin]\nname = \"no-such-skin\"\ncursor = \"glow\"\n[skin.colors]\ngreen = \"zzz\"\n",
     );
     let (mut app, _rx) = test_app();
     app.config = crate::config::ConfigLoader::from_dir(Some(dir.clone()));
@@ -22295,6 +23575,14 @@ async fn reload_reports_skin_validation_warnings() {
         "{:?}",
         app.config_warnings
     );
+    assert!(
+        app.config_warnings
+            .iter()
+            .any(|w| w.contains("skin.cursor") && w.contains("glow")),
+        "{:?}",
+        app.config_warnings
+    );
+    assert_eq!(crate::theme::cursor_style(), crate::theme::CursorStyle::Bar);
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -24004,6 +25292,30 @@ fn named_plugin(command: &str, args: &[&str]) -> crate::config::Plugin {
     }
 }
 
+fn sleep_plugin() -> crate::config::Plugin {
+    #[cfg(windows)]
+    {
+        named_plugin("ping", &["-n", "31", "127.0.0.1"])
+    }
+    #[cfg(not(windows))]
+    {
+        named_plugin("sleep", &["20"])
+    }
+}
+
+fn echo_plugin(text: &str) -> crate::config::Plugin {
+    #[cfg(windows)]
+    {
+        let mut args = vec!["/C", "echo"];
+        args.extend(text.split(' '));
+        named_plugin("cmd", &args)
+    }
+    #[cfg(not(windows))]
+    {
+        named_plugin("echo", &[text])
+    }
+}
+
 async fn plugin_result(rx: &mut Receiver<Msg>) -> Msg {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -24184,6 +25496,7 @@ async fn network_load_plugins_confirm_and_obey_readonly_and_guardrails() {
     assert!(app.pending.is_some());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn context_plugin_runs_without_selection_and_receives_request() {
     let (mut app, mut rx) = test_app();
@@ -24202,6 +25515,7 @@ async fn context_plugin_runs_without_selection_and_receives_request() {
     assert_eq!(request["namespace"], app.namespace);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn package_report_renders_tables_and_remains_searchable() {
     let (mut app, mut rx) = app_with_pod();
@@ -24248,6 +25562,7 @@ async fn package_report_renders_tables_and_remains_searchable() {
     assert_eq!(app.detail.match_lines().len(), 1);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn invalid_report_is_a_visible_failure() {
     let (mut app, mut rx) = app_with_pod();
@@ -24268,7 +25583,7 @@ async fn invalid_report_is_a_visible_failure() {
 #[tokio::test]
 async fn cancelling_and_replacing_plugins_rejects_stale_results() {
     let (mut app, _rx) = app_with_pod();
-    let mut plugin = named_plugin("sleep", &["20"]);
+    let mut plugin = sleep_plugin();
     plugin.output = Some("popup".into());
     app.plugins = vec![plugin];
     plugin_command(&mut app, "example-plugin");
@@ -24300,7 +25615,7 @@ async fn cancelling_and_replacing_plugins_rejects_stale_results() {
 #[tokio::test]
 async fn context_switch_and_quit_cancel_plugin_tasks() {
     let (mut app, _rx) = app_with_pod();
-    let mut plugin = named_plugin("sleep", &["20"]);
+    let mut plugin = sleep_plugin();
     plugin.output = Some("popup".into());
     app.plugins = vec![plugin];
     plugin_command(&mut app, "example-plugin");
@@ -24314,6 +25629,7 @@ async fn context_switch_and_quit_cancel_plugin_tasks() {
     assert!(app.plugin_task.is_none());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn package_commands_keep_scope_inputs_readonly_and_guardrails_separate() {
     let dir = std::env::temp_dir().join(format!("sofka-command-package-ui-{}", std::process::id()));
@@ -24435,6 +25751,7 @@ mutating = false
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_package_reload_loads_valid_packages_and_isolates_invalid_ones() {
     let dir = std::env::temp_dir().join(format!("sofka-plugin-reload-{}", std::process::id()));
@@ -24477,6 +25794,7 @@ async fn plugin_package_reload_loads_valid_packages_and_isolates_invalid_ones() 
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn reload_loads_a_managed_install_and_keeps_the_first_of_two_palette_commands() {
     let dir = std::env::temp_dir().join(format!("sofka-managed-reload-{}", std::process::id()));
@@ -24556,6 +25874,7 @@ async fn reload_loads_a_managed_install_and_keeps_the_first_of_two_palette_comma
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn reload_keeps_a_package_published_for_a_target_this_build_does_not_know() {
     let dir = std::env::temp_dir().join(format!("sofka-future-target-{}", std::process::id()));
@@ -24670,6 +25989,7 @@ async fn context_plugin_cannot_bypass_namespace_guardrails_in_all_namespaces_mod
     assert!(app.flash.contains("blocked by guardrail"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn package_request_uses_the_selected_snapshot_and_limits_large_objects() {
     let (mut app, mut rx) = app_with_pod();
@@ -24709,7 +26029,7 @@ async fn package_request_uses_the_selected_snapshot_and_limits_large_objects() {
 #[tokio::test]
 async fn plugin_timeout_is_visible_through_the_command_path() {
     let (mut app, mut rx) = app_with_pod();
-    let mut plugin = named_plugin("sleep", &["30"]);
+    let mut plugin = sleep_plugin();
     plugin.output = Some("popup".into());
     plugin.timeout = Some("1s".into());
     app.plugins = vec![plugin];
@@ -25891,6 +27211,9 @@ async fn pvc_helper_rechecks_access_after_confirmation_and_cleans_up() {
 /// standing registry, so the fixture declares the kind itself.
 fn app_with_pvc(phase: &str) -> (App, Receiver<Msg>) {
     let (mut app, rx) = test_app();
+    // Keep a colon-free default local_path so Windows drive letters (`C:\...`)
+    // never trip `kubectl cp`'s `:` validation in unit tests.
+    app.pvc.local_path = std::path::PathBuf::from("/local");
     app.cluster
         .register_kind("", "PersistentVolumeClaim", "persistentvolumeclaims", true);
     app.switch_kind("persistentvolumeclaims");
@@ -26170,7 +27493,8 @@ async fn a_copy_of_a_folder_measures_the_whole_tree() {
 #[tokio::test]
 async fn an_upload_puts_its_bar_on_the_local_row_it_came_from() {
     use crate::pvcexplore::EntryKind;
-    let dir = std::env::temp_dir().join(format!("sofka-pvc-up-{}", std::process::id()));
+    let dir =
+        std::path::PathBuf::from("target").join(format!("sofka-pvc-up-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
 
     let (mut app, _rx) = app_with_pvc("Bound");
@@ -26398,14 +27722,16 @@ async fn a_transfer_job_carries_the_direction_into_every_part_of_itself() {
         ],
     );
 
-    let down = app.begin_transfer(
-        "ns".into(),
-        "api-0".into(),
-        Some("app".into()),
-        false,
-        "/srv/big.tar".into(),
-        "/tmp/big.tar".into(),
-    );
+    let down = app
+        .begin_transfer(
+            "ns".into(),
+            "api-0".into(),
+            Some("app".into()),
+            false,
+            "/srv/big.tar".into(),
+            "/tmp/big.tar".into(),
+        )
+        .unwrap();
     // Downloads read the volume once; nothing waits on their stdin.
     assert!(!down.exec.contains(&"-i".to_string()), "{:?}", down.exec);
     assert_eq!(down.cp[down.cp.len() - 2], "api-0:/srv/big.tar");
@@ -26416,40 +27742,46 @@ async fn a_transfer_job_carries_the_direction_into_every_part_of_itself() {
 
     // A directory has no size in a listing, so its total can only come from
     // `du` — the job says so by carrying none.
-    let dir = app.begin_transfer(
-        "ns".into(),
-        "api-0".into(),
-        Some("app".into()),
-        false,
-        "/srv/cache".into(),
-        "/tmp/cache".into(),
-    );
+    let dir = app
+        .begin_transfer(
+            "ns".into(),
+            "api-0".into(),
+            Some("app".into()),
+            false,
+            "/srv/cache".into(),
+            "/tmp/cache".into(),
+        )
+        .unwrap();
     assert_eq!(dir.known, None);
 
     // An upload from somewhere other than the local pane gets no row, the
     // same way: `t` takes typed paths too.
-    let stray = app.begin_transfer(
-        "ns".into(),
-        "api-0".into(),
-        Some("app".into()),
-        true,
-        "/somewhere/else/notes.txt".into(),
-        "/srv/notes.txt".into(),
-    );
+    let stray = app
+        .begin_transfer(
+            "ns".into(),
+            "api-0".into(),
+            Some("app".into()),
+            true,
+            "/somewhere/else/notes.txt".into(),
+            "/srv/notes.txt".into(),
+        )
+        .unwrap();
     assert_eq!(stray.known, None);
     assert_eq!(app.transfers.last().and_then(|t| t.anchor.clone()), None);
 
     // A path the browser is not showing gets no row: `t` transfers any path
     // the user types, and a bar on the row that happens to share its name
     // would point at the wrong file.
-    let elsewhere = app.begin_transfer(
-        "ns".into(),
-        "api-0".into(),
-        Some("app".into()),
-        false,
-        "/elsewhere/big.tar".into(),
-        "/tmp/big.tar".into(),
-    );
+    let elsewhere = app
+        .begin_transfer(
+            "ns".into(),
+            "api-0".into(),
+            Some("app".into()),
+            false,
+            "/elsewhere/big.tar".into(),
+            "/tmp/big.tar".into(),
+        )
+        .unwrap();
     assert_eq!(elsewhere.known, None);
     assert_eq!(
         app.transfers
@@ -26460,14 +27792,16 @@ async fn a_transfer_job_carries_the_direction_into_every_part_of_itself() {
     );
     assert!(app.pane_transfers(Pane::Remote, "/srv").is_empty());
 
-    let up = app.begin_transfer(
-        "ns".into(),
-        "api-0".into(),
-        Some("app".into()),
-        true,
-        "/tmp/notes.txt".into(),
-        "/srv/notes.txt".into(),
-    );
+    let up = app
+        .begin_transfer(
+            "ns".into(),
+            "api-0".into(),
+            Some("app".into()),
+            true,
+            "/tmp/notes.txt".into(),
+            "/srv/notes.txt".into(),
+        )
+        .unwrap();
     // The upload's watcher lives until its stdin closes, so it must have one.
     assert!(up.exec.contains(&"-i".to_string()), "{:?}", up.exec);
     // And its size comes from a `stat` in the task, not from the local
@@ -27132,7 +28466,8 @@ async fn a_superseded_resolve_never_opens_the_browser() {
 #[tokio::test]
 async fn downloading_over_an_existing_local_file_asks_first() {
     use crate::pvcexplore::EntryKind;
-    let dir = std::env::temp_dir().join(format!("sofka-pvc-test-{}", std::process::id()));
+    let dir =
+        std::path::PathBuf::from("target").join(format!("sofka-pvc-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("a.txt"), b"old").unwrap();
 
@@ -27283,7 +28618,8 @@ async fn browsing_still_offers_a_helper_pod_when_only_shells_are_denied() {
 #[tokio::test]
 async fn confirming_an_overwrite_downloads_rather_than_uploading() {
     use crate::pvcexplore::EntryKind;
-    let dir = std::env::temp_dir().join(format!("sofka-pvc-dl-{}", std::process::id()));
+    let dir =
+        std::path::PathBuf::from("target").join(format!("sofka-pvc-dl-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("a.txt"), b"old").unwrap();
 
@@ -28051,7 +29387,7 @@ async fn drain_api_case(
         ..Default::default()
     });
     drain_open(&mut app);
-    if eviction_code == 429 {
+    if matches!(eviction_code, 409 | 429) {
         drain_field(&mut app, 5, "1s");
     }
     drain_start(&mut app);
@@ -28087,7 +29423,13 @@ async fn drain_form_cancels_resets_and_validates_options() {
     assert_eq!(options.grace_period, Some(0));
     assert_eq!(options.timeout, Duration::from_secs(5405));
     assert!(options.force && options.delete_emptydir && options.disable_eviction);
+    // Esc on the drain confirmation returns to the drain form with options intact.
     app.handle_key(press(KeyCode::Esc)).unwrap();
+    assert_eq!(app.mode, Mode::Drain);
+    assert!(app.drain.options.force && app.drain.options.delete_emptydir);
+    // A second Esc closes the form back to the table, and reopening resets it.
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    assert_eq!(app.mode, Mode::Table);
     drain_open(&mut app);
     assert_eq!(app.drain.options, drain::DrainOptions::default());
     assert!(app.drain.grace.is_empty() && app.drain.timeout.is_empty());
@@ -28122,8 +29464,11 @@ async fn drain_respects_readonly_denial_bulk_limit_and_typed_confirmation() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
     }
     app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert_eq!(app.mode, Mode::Drain);
     assert!(app.flash.contains("did not match"));
     assert!(api.lock().unwrap().requests.is_empty());
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    assert_eq!(app.mode, Mode::Table);
     app.guardrails[0].max_bulk = Some(1);
     apply(
         &mut app,
@@ -30545,6 +31890,1216 @@ async fn argocd_view_does_not_follow_while_expanded_or_closed() {
     let request = app.argocd_request;
     app.follow_argocd_operation_at(later);
     assert_eq!(app.argocd_request, request);
+}
+
+fn app_of_apps_root(destination: serde_json::Value) -> serde_json::Value {
+    json!({
+        "apiVersion": "argoproj.io/v1alpha1",
+        "kind": "Application",
+        "metadata": {"name": "root", "namespace": "argocd"},
+        "spec": {
+            "project": "default",
+            "source": {
+                "repoURL": "https://github.com/example/fleet",
+                "path": "apps",
+                "targetRevision": "HEAD"
+            },
+            "destination": destination
+        },
+        "status": {
+            "sync": {"status": "Synced", "revision": "53e28ff20cc530b9ada2173fbbd64d48338583ba"},
+            "health": {"status": "Healthy"},
+            "resources": [
+                {"group": "argoproj.io", "version": "v1alpha1", "kind": "Application",
+                 "namespace": "argocd", "name": "child-a",
+                 "status": "Synced", "health": {"status": "Healthy"}},
+                {"version": "v1", "kind": "ConfigMap",
+                 "namespace": "argocd", "name": "cfg",
+                 "status": "Synced"}
+            ]
+        }
+    })
+}
+
+fn child_application(name: &str, sync: &str, health: &str, syncing: bool) -> serde_json::Value {
+    let mut obj = json!({
+        "apiVersion": "argoproj.io/v1alpha1",
+        "kind": "Application",
+        "metadata": {"name": name, "namespace": "argocd"},
+        "spec": {
+            "project": "default",
+            "destination": {"server": "https://kubernetes.default.svc", "namespace": "default"},
+            "syncPolicy": {"automated": {"prune": true, "selfHeal": true}}
+        },
+        "status": {
+            "sync": {"status": sync},
+            "health": {"status": health}
+        }
+    });
+    if syncing {
+        obj["operation"] = json!({"sync": {"prune": false}});
+    }
+    obj
+}
+
+type MockObjectStore = Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>>;
+
+/// Build an App whose mock API server serves GET from `objects` and records
+/// PATCHes while applying simple JSON merge patches onto `objects`.
+fn argocd_child_action_app(
+    plural: &str,
+    root: serde_json::Value,
+    initial_objects: Vec<(&str, &str, &str, serde_json::Value)>,
+) -> (App, Receiver<Msg>, MockObjectStore, PatchLog, String) {
+    use http_body_util::BodyExt;
+    let (mut app, rx) = test_app();
+    app.switch_kind(plural);
+    apply(&mut app, root);
+    app.table_state.select(Some(0));
+    let api_version = app
+        .cluster
+        .resolve_in_group("Application", ARGOCD_GROUP)
+        .unwrap()
+        .ar
+        .api_version;
+
+    let map: HashMap<String, serde_json::Value> = initial_objects
+        .into_iter()
+        .map(|(res_plural, ns, name, obj)| {
+            (
+                format!("/apis/{api_version}/namespaces/{ns}/{res_plural}/{name}"),
+                obj,
+            )
+        })
+        .collect();
+    let objects: Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>> =
+        Arc::new(std::sync::Mutex::new(map));
+    let patches = PatchLog::default();
+    let store = objects.clone();
+    let log = patches.clone();
+    app.cluster.client = kube::Client::new(
+        tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let store = store.clone();
+            let log = log.clone();
+            async move {
+                let method = request.method().clone();
+                let path = request.uri().path().to_string();
+                let body_bytes = request.into_body().collect().await.unwrap().to_bytes();
+                let (code, body) = match method {
+                    http::Method::GET => store
+                        .lock()
+                        .unwrap()
+                        .get(&path)
+                        .cloned()
+                        .map(|v| (200, v))
+                        .unwrap_or_else(|| {
+                            (
+                                404,
+                                json!({"apiVersion":"v1","kind":"Status","status":"Failure",
+                                       "message":"not found","reason":"NotFound","code":404}),
+                            )
+                        }),
+                    http::Method::PATCH => {
+                        let patch: serde_json::Value =
+                            serde_json::from_slice(&body_bytes).unwrap_or(serde_json::Value::Null);
+                        log.lock()
+                            .unwrap()
+                            .push(json!({"path": path.clone(), "body": patch.clone()}));
+                        let mut map = store.lock().unwrap();
+                        if let Some(obj) = map.get_mut(&path) {
+                            json_merge_patch(obj, &patch);
+                            (200, obj.clone())
+                        } else {
+                            (
+                                404,
+                                json!({"apiVersion":"v1","kind":"Status","status":"Failure",
+                                       "message":"not found","reason":"NotFound","code":404}),
+                            )
+                        }
+                    }
+                    other => panic!("unexpected {other} {path}"),
+                };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(code)
+                        .header("content-type", "application/json")
+                        .body(kube::client::Body::from(body.to_string().into_bytes()))
+                        .unwrap(),
+                )
+            }
+        }),
+        "default",
+    );
+    (app, rx, objects, patches, api_version)
+}
+
+fn json_merge_patch(target: &mut serde_json::Value, patch: &serde_json::Value) {
+    if let (Some(t), Some(p)) = (target.as_object_mut(), patch.as_object()) {
+        for (k, v) in p {
+            if v.is_null() {
+                t.remove(k);
+            } else if let Some(existing) = t.get_mut(k) {
+                json_merge_patch(existing, v);
+            } else {
+                t.insert(k.clone(), v.clone());
+            }
+        }
+    } else {
+        *target = patch.clone();
+    }
+}
+
+fn select_argocd_row(app: &mut App, prefix: &str) {
+    let idx = app
+        .argocd_items
+        .iter()
+        .position(|f| f.text.starts_with(prefix))
+        .unwrap_or_else(|| {
+            panic!(
+                "row starting with {prefix:?} not found in {:?}",
+                argocd_texts(app)
+            )
+        });
+    app.argocd_state.select(Some(idx));
+}
+
+fn choose_argocd_menu_item(app: &mut App, item: &str) {
+    app.handle_key(press(KeyCode::Char('t'))).unwrap();
+    assert_eq!(app.mode, Mode::FluxMenu);
+    let idx = app
+        .action_menu_items()
+        .iter()
+        .position(|s| *s == item)
+        .unwrap_or_else(|| panic!("menu item {item:?} not found"));
+    app.flux_menu_state.select(Some(idx));
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+}
+
+/// Pressing `t` on a child Application row in `:argocd` opens the Application
+/// action menu in place, patches the child (not the parent), stays in
+/// `:argocd`, refreshes quietly to show `Syncing`, and follows until it finishes.
+#[tokio::test]
+async fn argocd_view_syncs_child_application_in_place_and_follows_until_done() {
+    let root = app_of_apps_root(
+        json!({"server": "https://kubernetes.default.svc", "namespace": "argocd"}),
+    );
+    let (mut app, mut rx, objects, patches, api_version) = argocd_child_action_app(
+        "applications",
+        root.clone(),
+        vec![
+            ("applications", "argocd", "root", root),
+            (
+                "applications",
+                "argocd",
+                "child-a",
+                child_application("child-a", "OutOfSync", "Healthy", false),
+            ),
+        ],
+    );
+    let child_path = format!("/apis/{api_version}/namespaces/argocd/applications/child-a");
+    app.marked.insert("argocd/root".into());
+
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert_eq!(app.mode, Mode::Argocd);
+    receive_argocd_report(&mut app, &mut rx).await;
+    assert!(app.argocd_has_child_actions());
+    assert!(
+        argocd_texts(&app).contains(&"Application/child-a: OutOfSync / Healthy".to_string()),
+        "{:?}",
+        argocd_texts(&app)
+    );
+
+    select_argocd_row(&mut app, "Application/child-a:");
+    app.handle_key(press(KeyCode::Char('t'))).unwrap();
+    assert_eq!(app.mode, Mode::FluxMenu);
+    assert!(app.action_menu_over_argocd());
+    assert_eq!(app.action_menu_subject(), "ArgoCD");
+    assert_eq!(app.action_menu_items(), ARGOCD_MENU_ITEMS);
+    // Cancelling the menu returns to `:argocd` without patching.
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    assert_eq!(app.mode, Mode::Argocd);
+    assert!(patches.lock().unwrap().is_empty());
+
+    choose_argocd_menu_item(&mut app, "Sync now");
+    assert_eq!(app.mode, Mode::Argocd, "stays in the Argo CD view");
+    assert_eq!(app.marked.len(), 1, "table marks are not cleared");
+
+    // Wait for the patch flash, which triggers a quiet refresh of `:argocd`.
+    drain_until(&mut app, &mut rx, |app| {
+        app.flash.contains("sync requested: child-a")
+    })
+    .await;
+    receive_argocd_report(&mut app, &mut rx).await;
+
+    {
+        let log = patches.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0]["path"], child_path);
+        assert_eq!(
+            log[0]["body"],
+            json!({"operation": {"initiatedBy": {"username": "sofka"}, "sync": {"prune": false}}})
+        );
+    }
+
+    assert!(
+        argocd_texts(&app).contains(&"Application/child-a: Syncing / Healthy".to_string()),
+        "{:?}",
+        argocd_texts(&app)
+    );
+    assert!(
+        app.argocd_following,
+        "follows while child sync is in flight"
+    );
+    let selected = app.argocd_state.selected().unwrap();
+    assert_eq!(
+        app.argocd_items[selected].text, "Application/child-a: Syncing / Healthy",
+        "cursor stays on child-a across quiet refresh"
+    );
+
+    // Child finishes syncing; follow-up read updates row and stops following.
+    objects.lock().unwrap().insert(
+        child_path,
+        child_application("child-a", "Synced", "Healthy", false),
+    );
+    app.follow_argocd_operation_at(std::time::Instant::now() + Duration::from_secs(3));
+    receive_argocd_report(&mut app, &mut rx).await;
+    assert!(
+        argocd_texts(&app).contains(&"Application/child-a: Synced / Healthy".to_string()),
+        "{:?}",
+        argocd_texts(&app)
+    );
+    assert!(!app.argocd_following);
+}
+
+#[tokio::test]
+async fn argocd_view_child_sync_carries_spec_sync_options_and_retry() {
+    let root = app_of_apps_root(
+        json!({"server": "https://kubernetes.default.svc", "namespace": "argocd"}),
+    );
+    let mut child = child_application("child-a", "OutOfSync", "Healthy", false);
+    child["spec"]["syncPolicy"] = json!({
+        "syncOptions": ["CreateNamespace=true", "ServerSideApply=true"],
+        "retry": {"limit": 3}
+    });
+    let (mut app, mut rx, _, patches, api_version) = argocd_child_action_app(
+        "applications",
+        root.clone(),
+        vec![
+            ("applications", "argocd", "root", root),
+            ("applications", "argocd", "child-a", child),
+        ],
+    );
+    let child_path = format!("/apis/{api_version}/namespaces/argocd/applications/child-a");
+
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    receive_argocd_report(&mut app, &mut rx).await;
+    select_argocd_row(&mut app, "Application/child-a:");
+
+    choose_argocd_menu_item(&mut app, "Sync now");
+    drain_until(&mut app, &mut rx, |app| {
+        app.flash.contains("sync requested: child-a")
+    })
+    .await;
+
+    let log = patches.lock().unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0]["path"], child_path);
+    assert_eq!(
+        log[0]["body"],
+        json!({
+            "operation": {
+                "initiatedBy": {"username": "sofka"},
+                "sync": {
+                    "prune": false,
+                    "syncOptions": ["CreateNamespace=true", "ServerSideApply=true"]
+                },
+                "retry": {"limit": 3}
+            }
+        })
+    );
+}
+
+/// `Sync with prune` on a child Application in `:argocd` confirms over `:argocd`,
+/// respects `prune` guardrails, and returns to `:argocd` on cancel or accept.
+#[tokio::test]
+async fn argocd_view_child_sync_with_prune_confirms_and_respects_guardrails() {
+    let root = app_of_apps_root(
+        json!({"server": "https://kubernetes.default.svc", "namespace": "argocd"}),
+    );
+    let (mut app, mut rx, _, patches, api_version) = argocd_child_action_app(
+        "applications",
+        root.clone(),
+        vec![
+            ("applications", "argocd", "root", root),
+            (
+                "applications",
+                "argocd",
+                "child-a",
+                child_application("child-a", "OutOfSync", "Healthy", false),
+            ),
+        ],
+    );
+    let child_path = format!("/apis/{api_version}/namespaces/argocd/applications/child-a");
+
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    receive_argocd_report(&mut app, &mut rx).await;
+    select_argocd_row(&mut app, "Application/child-a:");
+
+    // Plain confirm: decline returns to Mode::Argocd without patching.
+    choose_argocd_menu_item(&mut app, "Sync with prune");
+    assert_eq!(app.mode, Mode::Confirm);
+    assert!(app.over_argocd_view());
+    assert!(
+        app.confirm_label
+            .contains("Sync child-a in argocd with prune")
+    );
+    app.handle_key(press(KeyCode::Char('n'))).unwrap();
+    assert_eq!(app.mode, Mode::Argocd);
+    assert!(patches.lock().unwrap().is_empty());
+
+    // Deny guardrail blocks the prune and stays in Mode::Argocd.
+    app.guardrails = vec![crate::config::Guardrail {
+        actions: vec!["prune".into()],
+        resources: vec!["applications".into()],
+        deny: true,
+        reason: Some("no prune here".into()),
+        ..Default::default()
+    }];
+    choose_argocd_menu_item(&mut app, "Sync with prune");
+    assert_eq!(app.mode, Mode::Argocd);
+    assert!(app.flash.contains("no prune here"), "{}", app.flash);
+    assert!(patches.lock().unwrap().is_empty());
+
+    // Typed confirmation guardrail prompts over Mode::Argocd and returns there.
+    app.guardrails = vec![crate::config::Guardrail {
+        actions: vec!["prune".into()],
+        resources: vec!["applications".into()],
+        confirmation: Some("type-resource-name".into()),
+        ..Default::default()
+    }];
+    choose_argocd_menu_item(&mut app, "Sync with prune");
+    assert_eq!(app.mode, Mode::Prompt);
+    assert!(app.over_argocd_view());
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    assert_eq!(app.mode, Mode::Argocd);
+
+    choose_argocd_menu_item(&mut app, "Sync with prune");
+    assert_eq!(app.mode, Mode::Prompt);
+    for ch in "child-a".chars() {
+        app.handle_key(press(KeyCode::Char(ch))).unwrap();
+    }
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert_eq!(app.mode, Mode::Argocd);
+    drain_until(&mut app, &mut rx, |app| {
+        app.flash.contains("sync with prune requested: child-a")
+    })
+    .await;
+    let log = patches.lock().unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0]["path"], child_path);
+    assert_eq!(
+        log[0]["body"],
+        json!({"operation": {"initiatedBy": {"username": "sofka"}, "sync": {"prune": true}}})
+    );
+}
+
+/// Non-Application rows, remote destinations, and read-only mode do not open
+/// the child action menu.
+#[tokio::test]
+async fn argocd_view_gates_t_on_local_child_applications_and_readonly() {
+    let root = app_of_apps_root(
+        json!({"server": "https://kubernetes.default.svc", "namespace": "argocd"}),
+    );
+    let (mut app, mut rx, _, _, _) = argocd_child_action_app(
+        "applications",
+        root.clone(),
+        vec![
+            ("applications", "argocd", "root", root),
+            (
+                "applications",
+                "argocd",
+                "child-a",
+                child_application("child-a", "OutOfSync", "Healthy", false),
+            ),
+        ],
+    );
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    receive_argocd_report(&mut app, &mut rx).await;
+
+    // Non-Application managed row.
+    select_argocd_row(&mut app, "ConfigMap/cfg:");
+    app.handle_key(press(KeyCode::Char('t'))).unwrap();
+    assert_eq!(app.mode, Mode::Argocd);
+    assert!(app.flash.contains("Application"), "{}", app.flash);
+
+    // Read-only mode blocks `t` even on a child Application.
+    select_argocd_row(&mut app, "Application/child-a:");
+    app.readonly = true;
+    app.handle_key(press(KeyCode::Char('t'))).unwrap();
+    assert_eq!(app.mode, Mode::Argocd);
+    assert!(app.flash.contains("read-only"), "{}", app.flash);
+
+    // Remote destination blocks `t` so it cannot patch the wrong cluster.
+    let remote =
+        app_of_apps_root(json!({"server": "https://other.example:6443", "namespace": "argocd"}));
+    let (mut remote_app, mut remote_rx, _, _, _) = argocd_child_action_app(
+        "applications",
+        remote.clone(),
+        vec![("applications", "argocd", "root", remote)],
+    );
+    remote_app.handle_key(press(KeyCode::Enter)).unwrap();
+    receive_argocd_report(&mut remote_app, &mut remote_rx).await;
+    assert!(!remote_app.argocd_has_child_actions());
+    select_argocd_row(&mut remote_app, "Application/child-a:");
+    remote_app.handle_key(press(KeyCode::Char('t'))).unwrap();
+    assert_eq!(remote_app.mode, Mode::Argocd);
+    assert!(
+        remote_app.flash.contains("other.example:6443"),
+        "{}",
+        remote_app.flash
+    );
+}
+
+/// Opening `:argocd` on an ApplicationSet exposes the full Application `t`
+/// menu on each produced Application and targets `applications` (not
+/// `applicationsets`), showing `(suspended)` after a suspend patch lands.
+#[tokio::test]
+async fn argocd_view_on_applicationset_acts_on_produced_application() {
+    let appset = argocd_applicationset();
+    let (mut app, mut rx, _, patches, api_version) = argocd_child_action_app(
+        "applicationsets",
+        appset.clone(),
+        vec![
+            ("applicationsets", "argocd", "team-a", appset),
+            (
+                "applications",
+                "argocd",
+                "team-a-dev",
+                child_application("team-a-dev", "Synced", "Healthy", false),
+            ),
+        ],
+    );
+    let child_path = format!("/apis/{api_version}/namespaces/argocd/applications/team-a-dev");
+
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    receive_argocd_report(&mut app, &mut rx).await;
+    assert!(app.argocd_has_child_actions());
+
+    select_argocd_row(&mut app, "Application/team-a-dev:");
+    app.handle_key(press(KeyCode::Char('t'))).unwrap();
+    assert_eq!(app.mode, Mode::FluxMenu);
+    assert_eq!(
+        app.action_menu_items(),
+        ARGOCD_MENU_ITEMS,
+        "produced row gets the full Application menu, not the ApplicationSet menu"
+    );
+    let suspend_idx = ARGOCD_MENU_ITEMS
+        .iter()
+        .position(|s| *s == "Suspend")
+        .unwrap();
+    app.flux_menu_state.select(Some(suspend_idx));
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert_eq!(app.mode, Mode::Argocd);
+
+    drain_until(&mut app, &mut rx, |app| {
+        app.flash.contains("suspended team-a-dev")
+    })
+    .await;
+    receive_argocd_report(&mut app, &mut rx).await;
+
+    let log = patches.lock().unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0]["path"], child_path);
+    assert!(
+        argocd_texts(&app)
+            .contains(&"Application/team-a-dev: Synced / Healthy (suspended)".to_string()),
+        "{:?}",
+        argocd_texts(&app)
+    );
+}
+
+/// A managed child ApplicationSet gets the ApplicationSet suspend/resume menu.
+#[tokio::test]
+async fn argocd_view_supports_child_applicationset_menu() {
+    let mut root = app_of_apps_root(
+        json!({"server": "https://kubernetes.default.svc", "namespace": "argocd"}),
+    );
+    root["status"]["resources"] = json!([
+        {"group": "argoproj.io", "version": "v1alpha1", "kind": "ApplicationSet",
+         "namespace": "argocd", "name": "team-a", "status": "Synced"}
+    ]);
+    let (mut app, mut rx, _, _, _) = argocd_child_action_app(
+        "applications",
+        root.clone(),
+        vec![("applications", "argocd", "root", root)],
+    );
+
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    receive_argocd_report(&mut app, &mut rx).await;
+    select_argocd_row(&mut app, "ApplicationSet/team-a:");
+    app.handle_key(press(KeyCode::Char('t'))).unwrap();
+    assert_eq!(app.mode, Mode::FluxMenu);
+    assert_eq!(app.action_menu_items(), ARGOCD_APPSET_MENU_ITEMS);
+}
+
+/// Opening another `t` menu (or help) before a child sync's patch finishes
+/// must not drop the quiet refresh: closing the overlay still shows `Syncing`
+/// and starts the follow loop.
+#[tokio::test]
+async fn argocd_view_refreshes_child_sync_while_another_overlay_is_open() {
+    let mut root = app_of_apps_root(
+        json!({"server": "https://kubernetes.default.svc", "namespace": "argocd"}),
+    );
+    root["status"]["resources"] = json!([
+        {"group": "argoproj.io", "version": "v1alpha1", "kind": "Application",
+         "namespace": "argocd", "name": "child-a", "status": "Synced"},
+        {"group": "argoproj.io", "version": "v1alpha1", "kind": "Application",
+         "namespace": "argocd", "name": "child-b", "status": "Synced"}
+    ]);
+    let (mut app, mut rx, _, _, _) = argocd_child_action_app(
+        "applications",
+        root.clone(),
+        vec![
+            ("applications", "argocd", "root", root),
+            (
+                "applications",
+                "argocd",
+                "child-a",
+                child_application("child-a", "OutOfSync", "Healthy", false),
+            ),
+            (
+                "applications",
+                "argocd",
+                "child-b",
+                child_application("child-b", "OutOfSync", "Healthy", false),
+            ),
+        ],
+    );
+
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    receive_argocd_report(&mut app, &mut rx).await;
+
+    // Trigger sync on child-a, then immediately open the `t` menu on child-b
+    // before child-a's Msg::Flash has been processed.
+    select_argocd_row(&mut app, "Application/child-a:");
+    choose_argocd_menu_item(&mut app, "Sync now");
+    select_argocd_row(&mut app, "Application/child-b:");
+    app.handle_key(press(KeyCode::Char('t'))).unwrap();
+    assert_eq!(app.mode, Mode::FluxMenu);
+
+    drain_until(&mut app, &mut rx, |app| {
+        app.flash.contains("sync requested: child-a")
+    })
+    .await;
+    receive_argocd_report(&mut app, &mut rx).await;
+
+    // Dismiss child-b's menu and verify child-a's sync is reflected and followed.
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    assert_eq!(app.mode, Mode::Argocd);
+    assert!(
+        argocd_texts(&app).contains(&"Application/child-a: Syncing / Healthy".to_string()),
+        "{:?}",
+        argocd_texts(&app)
+    );
+    assert!(app.argocd_following);
+}
+
+fn choose_argocd_selective_item(app: &mut App, item: &str) {
+    app.handle_key(press(KeyCode::Char('s'))).unwrap();
+    assert_eq!(app.mode, Mode::FluxMenu);
+    let idx = app
+        .action_menu_items()
+        .iter()
+        .position(|s| *s == item)
+        .unwrap_or_else(|| panic!("menu item {item:?} not found"));
+    app.flux_menu_state.select(Some(idx));
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+}
+
+/// Pressing `t` on row 0 in `:argocd` acts on the current Application (even
+/// when its destination is a remote cluster) or ApplicationSet itself.
+#[tokio::test]
+async fn argocd_view_row_zero_t_acts_on_current_application_and_applicationset() {
+    let remote =
+        app_of_apps_root(json!({"server": "https://other.example:6443", "namespace": "argocd"}));
+    let (mut app, mut rx, _, patches, api_version) = argocd_child_action_app(
+        "applications",
+        remote.clone(),
+        vec![("applications", "argocd", "root", remote)],
+    );
+    let root_path = format!("/apis/{api_version}/namespaces/argocd/applications/root");
+
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    receive_argocd_report(&mut app, &mut rx).await;
+    assert!(app.argocd_can_act());
+
+    // Jump to row 0 (`g`) and trigger Sync now on the current Application.
+    app.handle_key(press(KeyCode::Char('g'))).unwrap();
+    assert_eq!(app.argocd_state.selected(), Some(0));
+    choose_argocd_menu_item(&mut app, "Sync now");
+    assert_eq!(app.mode, Mode::Argocd);
+
+    drain_until(&mut app, &mut rx, |app| {
+        app.flash.contains("sync requested: root")
+    })
+    .await;
+    receive_argocd_report(&mut app, &mut rx).await;
+
+    {
+        let log = patches.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0]["path"], root_path);
+        assert_eq!(
+            log[0]["body"],
+            json!({"operation": {"initiatedBy": {"username": "sofka"}, "sync": {"prune": false}}})
+        );
+    }
+    assert_eq!(
+        app.argocd_items[0].text,
+        "Application/root: Syncing / Healthy"
+    );
+    assert!(app.argocd_following);
+    assert_eq!(app.argocd_state.selected(), Some(0));
+
+    // Row 0 on an ApplicationSet opens the ApplicationSet menu and patches it.
+    let appset = argocd_applicationset();
+    let (mut set_app, mut set_rx, _, set_patches, set_api_version) = argocd_child_action_app(
+        "applicationsets",
+        appset.clone(),
+        vec![("applicationsets", "argocd", "team-a", appset)],
+    );
+    let set_path = format!("/apis/{set_api_version}/namespaces/argocd/applicationsets/team-a");
+    set_app.handle_key(press(KeyCode::Enter)).unwrap();
+    receive_argocd_report(&mut set_app, &mut set_rx).await;
+    set_app.handle_key(press(KeyCode::Char('g'))).unwrap();
+    set_app.handle_key(press(KeyCode::Char('t'))).unwrap();
+    assert_eq!(set_app.mode, Mode::FluxMenu);
+    assert_eq!(set_app.action_menu_items(), ARGOCD_APPSET_MENU_ITEMS);
+    set_app.handle_key(press(KeyCode::Enter)).unwrap();
+    drain_until(&mut set_app, &mut set_rx, |app| {
+        app.flash.contains("suspended team-a")
+    })
+    .await;
+    let set_log = set_patches.lock().unwrap();
+    assert_eq!(set_log.len(), 1);
+    assert_eq!(set_log[0]["path"], set_path);
+}
+
+/// Opening `:argocd` from a managed Deployment still resolves the owning
+/// Application as `argocd_subject`, so row-0 `t` and `s` selective sync both
+/// patch that Application.
+#[tokio::test]
+async fn argocd_view_row_zero_t_and_s_work_when_opened_from_managed_deployment() {
+    use http_body_util::BodyExt;
+
+    let deploy = json!({
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+            "name": "web",
+            "namespace": "default",
+            "annotations": {
+                "argocd.argoproj.io/tracking-id": "root:apps/Deployment:default/web"
+            }
+        }
+    });
+    let mut root = app_of_apps_root(
+        json!({"server": "https://kubernetes.default.svc", "namespace": "default"}),
+    );
+    root["status"]["resources"] = json!([
+        {"group": "apps", "version": "v1", "kind": "Deployment",
+         "namespace": "default", "name": "web", "status": "OutOfSync"},
+        {"version": "v1", "kind": "ConfigMap",
+         "namespace": "default", "name": "cfg", "status": "OutOfSync"}
+    ]);
+
+    let (mut app, mut rx) = test_app();
+    app.switch_kind("deployments");
+    apply(&mut app, deploy.clone());
+    app.table_state.select(Some(0));
+    let app_api_version = app
+        .cluster
+        .resolve_in_group("Application", ARGOCD_GROUP)
+        .unwrap()
+        .ar
+        .api_version;
+    let root_path = format!("/apis/{app_api_version}/namespaces/argocd/applications/root");
+    let list_path = format!("/apis/{app_api_version}/applications");
+
+    let objects: MockObjectStore = Arc::new(std::sync::Mutex::new(HashMap::from([
+        (
+            "/apis/apps/v1/namespaces/default/deployments/web".to_string(),
+            deploy,
+        ),
+        (root_path.clone(), root.clone()),
+    ])));
+    let patches = PatchLog::default();
+    let store = objects.clone();
+    let log = patches.clone();
+    let root_key = root_path.clone();
+    app.cluster.client = kube::Client::new(
+        tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let store = store.clone();
+            let log = log.clone();
+            let list_path = list_path.clone();
+            let root_key = root_key.clone();
+            async move {
+                let method = request.method().clone();
+                let path = request.uri().path().to_string();
+                let body_bytes = request.into_body().collect().await.unwrap().to_bytes();
+                let (code, body) = match method {
+                    http::Method::GET if path == list_path => {
+                        let item = store.lock().unwrap().get(&root_key).cloned().unwrap();
+                        (
+                            200,
+                            json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "ApplicationList",
+                                   "metadata": {}, "items": [item]}),
+                        )
+                    }
+                    http::Method::GET => store
+                        .lock()
+                        .unwrap()
+                        .get(&path)
+                        .cloned()
+                        .map(|v| (200, v))
+                        .unwrap_or_else(|| (404, json!({"code": 404}))),
+                    http::Method::PATCH => {
+                        let patch: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+                        log.lock()
+                            .unwrap()
+                            .push(json!({"path": path.clone(), "body": patch.clone()}));
+                        let mut map = store.lock().unwrap();
+                        if let Some(obj) = map.get_mut(&path) {
+                            json_merge_patch(obj, &patch);
+                            (200, obj.clone())
+                        } else {
+                            (404, json!({"code": 404}))
+                        }
+                    }
+                    other => panic!("unexpected {other} {path}"),
+                };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(code)
+                        .header("content-type", "application/json")
+                        .body(kube::client::Body::from(body.to_string().into_bytes()))
+                        .unwrap(),
+                )
+            }
+        }),
+        "default",
+    );
+
+    open_argocd_view(&mut app);
+    receive_argocd_report(&mut app, &mut rx).await;
+
+    // Row 0 `t` targets Application/root, not Deployment/web.
+    app.handle_key(press(KeyCode::Char('g'))).unwrap();
+    choose_argocd_menu_item(&mut app, "Sync now");
+    drain_until(&mut app, &mut rx, |app| {
+        app.flash.contains("sync requested: root")
+    })
+    .await;
+    receive_argocd_report(&mut app, &mut rx).await;
+
+    // The controller finishes the first sync; a new one is refused while it is pending.
+    objects.lock().unwrap().get_mut(&root_path).unwrap()["operation"] = Value::Null;
+
+    // `s` on ConfigMap/cfg patches Application/root with `operation.sync.resources`.
+    select_argocd_row(&mut app, "ConfigMap/cfg:");
+    choose_argocd_selective_item(&mut app, "Sync selected");
+    drain_until(&mut app, &mut rx, |app| {
+        app.flash
+            .contains("sync requested: ConfigMap/default/cfg in root")
+    })
+    .await;
+    receive_argocd_report(&mut app, &mut rx).await;
+
+    let log = patches.lock().unwrap();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0]["path"], root_path);
+    assert_eq!(log[1]["path"], root_path);
+    assert_eq!(
+        log[1]["body"],
+        json!({
+            "operation": {
+                "initiatedBy": {"username": "sofka"},
+                "sync": {
+                    "prune": false,
+                    "resources": [
+                        {"kind": "ConfigMap", "name": "cfg", "namespace": "default"}
+                    ]
+                }
+            }
+        })
+    );
+}
+
+/// `space` marks managed rows in `:argocd` (separate from table marks), `esc`
+/// clears marks before closing, `t` acts on marked local child Applications in
+/// bulk while rejecting mixed kinds, and refreshes prune vanished marks.
+#[tokio::test]
+async fn argocd_view_space_marking_and_bulk_child_actions() {
+    let mut root = app_of_apps_root(
+        json!({"server": "https://kubernetes.default.svc", "namespace": "argocd"}),
+    );
+    root["status"]["resources"] = json!([
+        {"group": "argoproj.io", "version": "v1alpha1", "kind": "Application",
+         "namespace": "argocd", "name": "child-a", "status": "Synced"},
+        {"group": "argoproj.io", "version": "v1alpha1", "kind": "Application",
+         "namespace": "argocd", "name": "child-b", "status": "Synced"},
+        {"group": "argoproj.io", "version": "v1alpha1", "kind": "ApplicationSet",
+         "namespace": "argocd", "name": "team-a", "status": "Synced"},
+        {"version": "v1", "kind": "ConfigMap",
+         "namespace": "argocd", "name": "cfg", "status": "Synced"}
+    ]);
+    let (mut app, mut rx, objects, patches, api_version) = argocd_child_action_app(
+        "applications",
+        root.clone(),
+        vec![
+            ("applications", "argocd", "root", root),
+            (
+                "applications",
+                "argocd",
+                "child-a",
+                child_application("child-a", "OutOfSync", "Healthy", false),
+            ),
+            (
+                "applications",
+                "argocd",
+                "child-b",
+                child_application("child-b", "OutOfSync", "Healthy", false),
+            ),
+        ],
+    );
+    let root_path = format!("/apis/{api_version}/namespaces/argocd/applications/root");
+    let child_a_path = format!("/apis/{api_version}/namespaces/argocd/applications/child-a");
+    let child_b_path = format!("/apis/{api_version}/namespaces/argocd/applications/child-b");
+    app.marked.insert("argocd/root".into());
+
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    receive_argocd_report(&mut app, &mut rx).await;
+
+    // Row 0 cannot be marked.
+    app.handle_key(press(KeyCode::Char('g'))).unwrap();
+    app.handle_key(press(KeyCode::Char(' '))).unwrap();
+    assert!(app.argocd_marked.is_empty());
+    assert!(app.flash.contains("managed resource"), "{}", app.flash);
+
+    // Mark child-a and child-b; cursor stays on each row on `space`.
+    select_argocd_row(&mut app, "Application/child-a:");
+    let idx_a = app.argocd_state.selected().unwrap();
+    app.handle_key(press(KeyCode::Char(' '))).unwrap();
+    assert_eq!(app.argocd_state.selected(), Some(idx_a));
+    assert!(app.argocd_row_marked(idx_a));
+    // Toggle off and back on.
+    app.handle_key(press(KeyCode::Char(' '))).unwrap();
+    assert!(!app.argocd_row_marked(idx_a));
+    app.handle_key(press(KeyCode::Char(' '))).unwrap();
+    assert!(app.argocd_row_marked(idx_a));
+
+    select_argocd_row(&mut app, "Application/child-b:");
+    app.handle_key(press(KeyCode::Char(' '))).unwrap();
+    assert_eq!(app.argocd_marked.len(), 2);
+
+    // First `esc` clears marks and stays in `:argocd`; second `esc` leaves.
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    assert_eq!(app.mode, Mode::Argocd);
+    assert!(app.argocd_marked.is_empty());
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    assert_eq!(app.mode, Mode::Table);
+
+    // Re-open `:argocd`; `q` closes immediately and clears `:argocd` marks.
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    receive_argocd_report(&mut app, &mut rx).await;
+    select_argocd_row(&mut app, "Application/child-a:");
+    app.handle_key(press(KeyCode::Char(' '))).unwrap();
+    app.handle_key(press(KeyCode::Char('q'))).unwrap();
+    assert_eq!(app.mode, Mode::Table);
+    assert!(app.argocd_marked.is_empty());
+
+    // Re-open `:argocd` and test mixed-kind refusals for `t`.
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    receive_argocd_report(&mut app, &mut rx).await;
+    select_argocd_row(&mut app, "Application/child-a:");
+    app.handle_key(press(KeyCode::Char(' '))).unwrap();
+    select_argocd_row(&mut app, "ConfigMap/cfg:");
+    app.handle_key(press(KeyCode::Char(' '))).unwrap();
+    app.handle_key(press(KeyCode::Char('t'))).unwrap();
+    assert_eq!(app.mode, Mode::Argocd);
+    assert!(app.flash.contains("use s"), "{}", app.flash);
+    // Unmark ConfigMap, mark ApplicationSet -> mixed Application/ApplicationSet refused.
+    app.handle_key(press(KeyCode::Char(' '))).unwrap();
+    select_argocd_row(&mut app, "ApplicationSet/team-a:");
+    app.handle_key(press(KeyCode::Char(' '))).unwrap();
+    app.handle_key(press(KeyCode::Char('t'))).unwrap();
+    assert_eq!(app.mode, Mode::Argocd);
+    assert!(app.flash.contains("cannot mix"), "{}", app.flash);
+    // Unmark ApplicationSet, mark child-b -> bulk `t` patches both children.
+    app.handle_key(press(KeyCode::Char(' '))).unwrap();
+    select_argocd_row(&mut app, "Application/child-b:");
+    app.handle_key(press(KeyCode::Char(' '))).unwrap();
+    assert_eq!(app.argocd_marked.len(), 2);
+
+    choose_argocd_menu_item(&mut app, "Sync now");
+    assert_eq!(app.mode, Mode::Argocd);
+    assert!(app.argocd_marked.is_empty(), "argocd marks cleared on run");
+    assert_eq!(app.marked.len(), 1, "table marks stay untouched");
+
+    drain_until(&mut app, &mut rx, |app| {
+        app.flash.contains("sync requested: 2 applications")
+    })
+    .await;
+    receive_argocd_report(&mut app, &mut rx).await;
+
+    {
+        let log = patches.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0]["path"], child_a_path);
+        assert_eq!(log[1]["path"], child_b_path);
+    }
+    let lines = argocd_texts(&app);
+    assert!(
+        lines.contains(&"Application/child-a: Syncing / Healthy".to_string()),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"Application/child-b: Syncing / Healthy".to_string()),
+        "{lines:?}"
+    );
+
+    // Refresh prunes marks whose resource disappeared while keeping remaining marks.
+    select_argocd_row(&mut app, "Application/child-a:");
+    app.handle_key(press(KeyCode::Char(' '))).unwrap();
+    select_argocd_row(&mut app, "Application/child-b:");
+    app.handle_key(press(KeyCode::Char(' '))).unwrap();
+    objects.lock().unwrap().get_mut(&root_path).unwrap()["status"]["resources"] = json!([
+        {"group": "argoproj.io", "version": "v1alpha1", "kind": "Application",
+         "namespace": "argocd", "name": "child-a", "status": "Synced"}
+    ]);
+    app.handle_key(press(KeyCode::Char('r'))).unwrap();
+    receive_argocd_report(&mut app, &mut rx).await;
+    assert_eq!(app.argocd_marked.len(), 1);
+    let only = app.argocd_marked.iter().next().unwrap();
+    assert_eq!(only.name, "child-a");
+}
+
+/// `s` in `:argocd` selectively syncs a single managed row or marked managed
+/// rows in the current Application (including remote destinations), enforces
+/// prune confirmation & guardrails, and refuses ApplicationSets / row 0.
+#[tokio::test]
+async fn argocd_view_selective_sync_single_marked_prune_and_remote() {
+    let mut root = app_of_apps_root(
+        json!({"server": "https://kubernetes.default.svc", "namespace": "argocd"}),
+    );
+    root["status"]["resources"] = json!([
+        {"group": "argoproj.io", "version": "v1alpha1", "kind": "Application",
+         "namespace": "argocd", "name": "child-a", "status": "OutOfSync"},
+        {"group": "apps", "version": "v1", "kind": "Deployment",
+         "namespace": "default", "name": "web", "status": "OutOfSync"},
+        {"version": "v1", "kind": "ConfigMap",
+         "namespace": "default", "name": "cfg", "status": "OutOfSync"}
+    ]);
+    let (mut app, mut rx, objects, patches, api_version) = argocd_child_action_app(
+        "applications",
+        root.clone(),
+        vec![
+            ("applications", "argocd", "root", root),
+            (
+                "applications",
+                "argocd",
+                "child-a",
+                child_application("child-a", "Synced", "Healthy", false),
+            ),
+        ],
+    );
+    let root_path = format!("/apis/{api_version}/namespaces/argocd/applications/root");
+
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    receive_argocd_report(&mut app, &mut rx).await;
+    assert!(app.argocd_can_selective_sync());
+    assert!(
+        argocd_texts(&app)
+            .contains(&"Application/child-a: Synced / Healthy (manifest OutOfSync)".to_string()),
+        "{:?}",
+        argocd_texts(&app)
+    );
+
+    // Row 0 with no marks points the user to `t`.
+    app.handle_key(press(KeyCode::Char('g'))).unwrap();
+    app.handle_key(press(KeyCode::Char('s'))).unwrap();
+    assert_eq!(app.mode, Mode::Argocd);
+    assert!(app.flash.contains("t on row 0"), "{}", app.flash);
+
+    // Single managed row selective sync without marks: prune confirmation names
+    // the resource's own namespace ("default") distinctly from the app's ("argocd").
+    select_argocd_row(&mut app, "ConfigMap/cfg:");
+    choose_argocd_selective_item(&mut app, "Sync selected with prune");
+    assert_eq!(app.mode, Mode::Confirm);
+    assert!(
+        app.confirm_label
+            .contains("Sync ConfigMap/default/cfg in root (argocd) with prune"),
+        "{}",
+        app.confirm_label
+    );
+    app.handle_key(press(KeyCode::Char('n'))).unwrap();
+    assert_eq!(app.mode, Mode::Argocd);
+
+    app.handle_key(press(KeyCode::Char('s'))).unwrap();
+    assert_eq!(app.mode, Mode::FluxMenu);
+    assert!(app.action_menu_over_argocd());
+    assert_eq!(app.action_menu_items(), ARGOCD_SELECTIVE_MENU_ITEMS);
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert_eq!(app.mode, Mode::Argocd);
+
+    drain_until(&mut app, &mut rx, |app| {
+        app.flash
+            .contains("sync requested: ConfigMap/default/cfg in root")
+    })
+    .await;
+    receive_argocd_report(&mut app, &mut rx).await;
+    assert!(
+        argocd_texts(&app).contains(&"ConfigMap/cfg: Syncing".to_string()),
+        "{:?}",
+        argocd_texts(&app)
+    );
+    assert!(app.argocd_following);
+
+    // The controller finishes the first sync; a new one is refused while it is pending.
+    objects.lock().unwrap().get_mut(&root_path).unwrap()["operation"] = Value::Null;
+
+    // Multi-row selective sync with prune: confirm, guardrail deny, typed confirm.
+    select_argocd_row(&mut app, "Application/child-a:");
+    app.handle_key(press(KeyCode::Char(' '))).unwrap();
+    select_argocd_row(&mut app, "Deployment/web:");
+    app.handle_key(press(KeyCode::Char(' '))).unwrap();
+
+    choose_argocd_selective_item(&mut app, "Sync selected with prune");
+    assert_eq!(app.mode, Mode::Confirm);
+    assert!(app.over_argocd_view());
+    assert!(
+        app.confirm_label
+            .contains("Sync 2 resources in root (argocd) with prune"),
+        "{}",
+        app.confirm_label
+    );
+    // Declining keeps marks intact.
+    app.handle_key(press(KeyCode::Char('n'))).unwrap();
+    assert_eq!(app.mode, Mode::Argocd);
+    assert_eq!(app.argocd_marked.len(), 2);
+
+    // Deny guardrail blocks selective sync with prune.
+    app.guardrails = vec![crate::config::Guardrail {
+        actions: vec!["prune".into()],
+        resources: vec!["applications".into()],
+        deny: true,
+        reason: Some("no selective prune".into()),
+        ..Default::default()
+    }];
+    choose_argocd_selective_item(&mut app, "Sync selected with prune");
+    assert_eq!(app.mode, Mode::Argocd);
+    assert!(app.flash.contains("no selective prune"), "{}", app.flash);
+
+    // Typed-confirmation guardrail expects the Application name ("root").
+    app.guardrails = vec![crate::config::Guardrail {
+        actions: vec!["prune".into()],
+        resources: vec!["applications".into()],
+        confirmation: Some("type-resource-name".into()),
+        ..Default::default()
+    }];
+    choose_argocd_selective_item(&mut app, "Sync selected with prune");
+    assert_eq!(app.mode, Mode::Prompt);
+    assert!(app.over_argocd_view());
+    for ch in "root".chars() {
+        app.handle_key(press(KeyCode::Char(ch))).unwrap();
+    }
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert_eq!(app.mode, Mode::Argocd);
+    assert!(app.argocd_marked.is_empty());
+
+    drain_until(&mut app, &mut rx, |app| {
+        app.flash
+            .contains("sync with prune requested: 2 resources in root")
+    })
+    .await;
+    receive_argocd_report(&mut app, &mut rx).await;
+
+    {
+        let log = patches.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[1]["path"], root_path);
+        assert_eq!(
+            log[1]["body"],
+            json!({
+                "operation": {
+                    "initiatedBy": {"username": "sofka"},
+                    "sync": {
+                        "prune": true,
+                        "resources": [
+                            {"group": "argoproj.io", "kind": "Application", "name": "child-a", "namespace": "argocd"},
+                            {"group": "apps", "kind": "Deployment", "name": "web", "namespace": "default"}
+                        ]
+                    }
+                }
+            })
+        );
+    }
+    let lines = argocd_texts(&app);
+    assert!(
+        lines.contains(&"Application/child-a: Synced / Healthy (syncing in parent)".to_string()),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"Deployment/web: Syncing".to_string()),
+        "{lines:?}"
+    );
+
+    // Remote-destination Application still permits `s` selective sync because the
+    // Application CRD itself lives in the current cluster.
+    let remote =
+        app_of_apps_root(json!({"server": "https://other.example:6443", "namespace": "argocd"}));
+    let (mut remote_app, mut remote_rx, _, remote_patches, remote_api_version) =
+        argocd_child_action_app(
+            "applications",
+            remote.clone(),
+            vec![("applications", "argocd", "root", remote)],
+        );
+    let remote_root_path =
+        format!("/apis/{remote_api_version}/namespaces/argocd/applications/root");
+    remote_app.handle_key(press(KeyCode::Enter)).unwrap();
+    receive_argocd_report(&mut remote_app, &mut remote_rx).await;
+    select_argocd_row(&mut remote_app, "ConfigMap/cfg:");
+    choose_argocd_selective_item(&mut remote_app, "Sync selected");
+    drain_until(&mut remote_app, &mut remote_rx, |app| {
+        app.flash
+            .contains("sync requested: ConfigMap/argocd/cfg in root")
+    })
+    .await;
+    receive_argocd_report(&mut remote_app, &mut remote_rx).await;
+    assert_eq!(remote_patches.lock().unwrap()[0]["path"], remote_root_path);
+    let sel = remote_app.argocd_state.selected().unwrap();
+    assert_eq!(
+        remote_app.argocd_items[sel].text, "ConfigMap/cfg: Syncing",
+        "remote managed row stays selected when Sync operation section appears"
+    );
+
+    // ApplicationSet refuses `s`.
+    let appset = argocd_applicationset();
+    let (mut set_app, mut set_rx, _, _, _) = argocd_child_action_app(
+        "applicationsets",
+        appset.clone(),
+        vec![("applicationsets", "argocd", "team-a", appset)],
+    );
+    set_app.handle_key(press(KeyCode::Enter)).unwrap();
+    receive_argocd_report(&mut set_app, &mut set_rx).await;
+    assert!(!set_app.argocd_can_selective_sync());
+    set_app.handle_key(press(KeyCode::Char('s'))).unwrap();
+    assert_eq!(set_app.mode, Mode::Argocd);
+    assert!(
+        set_app.flash.contains("ApplicationSets"),
+        "{}",
+        set_app.flash
+    );
 }
 
 /// Leaving the view must drop a report still in flight, not let it land on a
@@ -33845,7 +36400,15 @@ async fn log_lookback_keys_keep_tail_limits_in_api_requests() {
                 app.handle_key(press(KeyCode::Enter)).unwrap();
                 let query = next_log_query(&mut queries).await;
                 assert_eq!(query.get("previous").map(String::as_str), Some("true"));
-                assert!(!query.contains_key("tailLines"));
+                assert_eq!(query.get("tailLines"), Some(&expected_tail));
+                assert_eq!(
+                    query.get("sinceSeconds").map(String::as_str),
+                    Some("172800")
+                );
+                app.handle_key(press(KeyCode::Char('0'))).unwrap();
+                let query = next_log_query(&mut queries).await;
+                assert_eq!(query.get("previous").map(String::as_str), Some("true"));
+                assert_eq!(query.get("tailLines"), Some(&expected_tail));
                 assert!(!query.contains_key("sinceSeconds"));
                 app.handle_key(press(KeyCode::Esc)).unwrap();
                 app.handle_key(press(KeyCode::Char('l'))).unwrap();
@@ -34990,7 +37553,9 @@ async fn read_pods_with_tls_and_auth(
         }
     });
     let (mut app, mut rx) = test_app();
-    app.cluster.client = crate::k8s::build_client(config, false, false).unwrap();
+    app.cluster.client = crate::k8s::build_client(config, false, false)
+        .await
+        .unwrap();
     app.kind = app.cluster.resolve("pods");
     app.kind_plural = "pods".into();
     app.handle_key(press(KeyCode::Char('r'))).unwrap();
@@ -35046,7 +37611,9 @@ async fn refresh_key_reports_oidc_refresh_failure_for_an_expired_token() {
             .unwrap(),
         );
         let (mut app, mut rx) = test_app();
-        app.cluster.client = crate::k8s::build_client(config, false, false).unwrap();
+        app.cluster.client = crate::k8s::build_client(config, false, false)
+            .await
+            .unwrap();
         app.kind = app.cluster.resolve("pods");
         app.kind_plural = "pods".into();
         app.handle_key(press(KeyCode::Char('r'))).unwrap();
@@ -35245,14 +37812,19 @@ fn describe_refresh_app() -> (App, Receiver<Msg>) {
     app.handle_key(press(KeyCode::Char('d'))).unwrap();
     app.describe_task.take().unwrap().abort();
     let claim = app.describe_source.as_ref().unwrap().0;
-    app.describe_source = Some((
-        claim,
-        vec![
-            "/bin/sh".into(),
-            "-c".into(),
-            "printf 'Events:\nnew event\n'".into(),
-        ],
-    ));
+    #[cfg(windows)]
+    let describe_argv = vec![
+        "cmd".into(),
+        "/C".into(),
+        "echo Events:&echo new event".into(),
+    ];
+    #[cfg(not(windows))]
+    let describe_argv = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        "printf 'Events:\nnew event\n'".into(),
+    ];
+    app.describe_source = Some((claim, describe_argv));
     if let Some(source) = app.document_source.as_mut() {
         source.view =
             refresh::RefreshView::Describe(app.describe_source.as_ref().unwrap().1.clone());
@@ -35343,13 +37915,20 @@ async fn describe_refresh_repeats_for_the_original_resource() {
     else {
         panic!("expected describe source")
     };
-    *argv = vec![
-        "/bin/sh".into(),
-        "-c".into(),
-        "printf '%s' \"$1\"".into(),
-        "describe".into(),
-        "web".into(),
-    ];
+    #[cfg(windows)]
+    {
+        *argv = vec!["cmd".into(), "/C".into(), "echo".into(), "web".into()];
+    }
+    #[cfg(not(windows))]
+    {
+        *argv = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "printf '%s' \"$1\"".into(),
+            "describe".into(),
+            "web".into(),
+        ];
+    }
     apply(
         &mut app,
         json!({"apiVersion":"v1", "kind":"Pod",
@@ -36470,7 +39049,7 @@ async fn quantity_formats_render_values_and_keep_unformatted_columns() {
         (json!("250m"), json!("512Mi"), "250m", "512Mi"),
         (json!("1000000n"), json!("1Gi"), "1m", "1.0Gi"),
         (json!("1500u"), json!("129M"), "2m", "123Mi"),
-        (json!("1e-3"), json!("1e6"), "1m", "1Mi"),
+        (json!("1e-3"), json!("1e6"), "1m", "977Ki"),
         (json!(4), json!(1048576), "4", "1Mi"),
         (json!(0), json!(0), "0m", "0Mi"),
         (json!("0"), json!("0Ki"), "0m", "0Mi"),
@@ -37016,9 +39595,10 @@ async fn configured_paging_preserves_view_behavior_and_text_input() {
         assert_eq!(app.detail.scroll, 0, "{mode:?}");
     }
     app.mode = Mode::Logs;
+    app.logs.view.lines = (0..100).map(|n| n.to_string()).collect();
     app.logs.viewport_h = 7;
     app.logs.viewport_rows = 100;
-    app.logs.follow = true;
+    app.logs.follow = false;
     app.handle_key(ctrl(KeyCode::Char('d'))).unwrap();
     assert_eq!(app.logs.view.scroll, 7);
     assert!(!app.logs.follow);
@@ -37156,9 +39736,10 @@ async fn configured_half_page_keys_scroll_half_a_page_in_text_views() {
         assert_eq!(app.detail.scroll, 0, "{mode:?}");
     }
     app.mode = Mode::Logs;
+    app.logs.view.lines = (0..100).map(|n| n.to_string()).collect();
     app.logs.viewport_h = 9;
     app.logs.viewport_rows = 100;
-    app.logs.follow = true;
+    app.logs.follow = false;
     app.handle_key(ctrl(KeyCode::Char('d'))).unwrap();
     assert_eq!(app.logs.view.scroll, 4);
     assert!(!app.logs.follow);
@@ -37395,9 +39976,11 @@ fn key_action_fixture(scope: &str) -> (App, Receiver<Msg>) {
         scroll: 5,
         ..Default::default()
     };
+    app.logs.view.lines = (0..60).map(|n| format!("line {n}")).collect();
     app.logs.viewport_rows = 60;
     app.logs.viewport_h = 5;
     app.logs.view.scroll = 10;
+    app.logs.follow = false;
     app.help_scroll = 5;
     app.help_max_scroll = 60;
     app.help_viewport_h = 5;
@@ -38290,6 +40873,7 @@ async fn shared_navigation_back_keeps_confirmation_cancel_keys() {
 
 #[tokio::test]
 async fn malformed_key_settings_do_not_discard_other_configuration() {
+    let _theme = crate::theme::test_guard();
     let dir = std::env::temp_dir().join(format!("sofka-key-shapes-{}", std::process::id()));
     let other_settings = r#"
 hide_header = true
@@ -38368,7 +40952,7 @@ async fn context_key_errors_name_the_destination_config() {
     assert_eq!(app.keymap.label("table", Action::PageDown), "f8");
     palette(&mut app, "ctx new");
     land_context(&mut app, "new");
-    let warnings = app.config_warnings.join("\n");
+    let warnings = app.config_warnings.join("\n").replace('\\', "/");
     assert!(warnings.contains("new/config.toml"), "{warnings}");
     assert!(!warnings.contains("old/config.toml"), "{warnings}");
     assert!(warnings.contains("keys.table.delete"), "{warnings}");
@@ -40283,7 +42867,7 @@ async fn document_fullscreen_survives_plugin_and_yaml_replacement() {
     app.handle_key(press(KeyCode::Char('F'))).unwrap();
     app.handle_key(press(KeyCode::Char('q'))).unwrap();
     assert_eq!(app.mode, Mode::Table);
-    let mut plugin = named_plugin("echo", &["plugin output"]);
+    let mut plugin = echo_plugin("plugin output");
     plugin.output = Some("popup".into());
     app.plugins = vec![plugin];
     plugin_command(&mut app, "example-plugin");
@@ -40616,7 +43200,7 @@ async fn yaml_config_reload_keys_sources_and_errors() {
 #[tokio::test]
 async fn yaml_migration_and_mixed_context_overrides() {
     let dir = std::env::temp_dir().join(format!("sofka-yaml-layers-{}", std::process::id()));
-    let cluster = dir.join("clusters/test-cluster");
+    let cluster = dir.join("clusters").join("test-cluster");
     let context = cluster.join("new");
     std::fs::create_dir_all(&context).unwrap();
     let original =
@@ -41298,12 +43882,14 @@ async fn drain_review_ctrl_c_cancels_each_confirmation_without_quitting() {
         }
         app.handle_key(ctrl(KeyCode::Char('c'))).unwrap();
         assert!(!app.should_quit, "{confirmation:?}");
-        assert_eq!(app.mode, Mode::Table);
+        assert_eq!(app.mode, Mode::Drain);
         assert!(app.confirm_action.is_none());
         assert!(app.prompt_kind.is_none());
         assert!(!app.drain.started());
         assert!(api.lock().unwrap().requests.is_empty());
 
+        app.handle_key(press(KeyCode::Esc)).unwrap();
+        assert_eq!(app.mode, Mode::Table);
         app.handle_key(ctrl(KeyCode::Char('d'))).unwrap();
         assert_eq!(app.mode, Mode::Confirm);
         assert!(!app.drain_confirmation());
@@ -41363,6 +43949,7 @@ async fn drain_review_retries_http_408_for_eviction_and_deletion() {
     }
 }
 
+#[cfg(unix)]
 async fn wait_plugin_diagnostic(app: &App, needle: &str) {
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -41383,6 +43970,7 @@ async fn wait_plugin_diagnostic(app: &App, needle: &str) {
     .expect("plugin did not stream diagnostics before exit");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_activity_opens_immediately_and_hides_reopens_and_scrolls_without_cancelling() {
     let (mut app, _rx) = app_with_pod();
@@ -41442,6 +44030,7 @@ async fn plugin_activity_opens_immediately_and_hides_reopens_and_scrolls_without
     assert!(app.plugin_activity.as_ref().unwrap().finished.is_some());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_activity_hidden_completion_preserves_palette_and_reopens_report() {
     let (mut app, mut rx) = app_with_pod();
@@ -41472,6 +44061,7 @@ async fn plugin_activity_hidden_completion_preserves_palette_and_reopens_report(
     assert_eq!(app.detail.lines.front().unwrap(), "Finished");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_activity_keeps_sanitized_failure_timeout_and_invalid_report_diagnostics() {
     for (script, timeout, expected) in [
@@ -41587,6 +44177,7 @@ async fn plugin_activity_ctrl_c_kills_descendants_and_rejects_stale_completion_a
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_activity_background_remains_unobtrusive_and_empty_reopen_is_a_notice() {
     let (mut app, mut rx) = app_with_pod();
@@ -41603,6 +44194,7 @@ async fn plugin_activity_background_remains_unobtrusive_and_empty_reopen_is_a_no
     assert!(app.flash.contains("1 ok"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_activity_bulk_streams_later_targets_before_ordered_completion() {
     let (mut app, mut rx) = app_with_two_marked_pods();
@@ -41644,6 +44236,7 @@ async fn plugin_activity_bulk_streams_later_targets_before_ordered_completion() 
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_activity_hidden_failure_records_error_and_silent_cancel_stays_readable() {
     let (mut app, mut rx) = app_with_pod();
@@ -41705,7 +44298,7 @@ async fn plugin_activity_toggle_preserves_running_job_and_typed_input_and_can_be
             KeyCode::Char(if binding.ends_with('t') { 't' } else { 'y' }),
             KeyModifiers::CONTROL | KeyModifiers::ALT,
         );
-        let mut plugin = named_plugin("sleep", &["20"]);
+        let mut plugin = sleep_plugin();
         plugin.output = Some("popup".into());
         app.plugins = vec![plugin];
         plugin_command(&mut app, "example-plugin");
@@ -41743,7 +44336,7 @@ async fn plugin_activity_toggle_restores_completed_diagnostics_and_enter_opens_r
     );
     app.handle_key(toggle).unwrap();
     assert!(app.flash.contains("no plugin activity"));
-    let mut plugin = named_plugin("echo", &["done"]);
+    let mut plugin = echo_plugin("done");
     plugin.output = Some("popup".into());
     app.plugins = vec![plugin];
     plugin_command(&mut app, "example-plugin");
@@ -41769,7 +44362,7 @@ async fn plugin_activity_colon_preserves_an_existing_palette_and_its_return_view
         KeyCode::Char('t'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     );
-    let mut plugin = named_plugin("sleep", &["20"]);
+    let mut plugin = sleep_plugin();
     plugin.output = Some("popup".into());
     app.plugins = vec![plugin];
     plugin_command(&mut app, "example-plugin");
@@ -41798,7 +44391,7 @@ async fn plugin_activity_ctrl_c_preserves_completed_outcome_and_duration() {
         KeyCode::Char('t'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     );
-    let mut plugin = named_plugin("echo", &["done"]);
+    let mut plugin = echo_plugin("done");
     plugin.output = Some("popup".into());
     app.plugins = vec![plugin];
     plugin_command(&mut app, "example-plugin");
@@ -41823,6 +44416,7 @@ async fn plugin_activity_ctrl_c_preserves_completed_outcome_and_duration() {
     assert_eq!(app.detail.lines.front().unwrap(), "done");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_activity_distinguishes_same_name_jobs_in_different_namespaces() {
     let (mut app, _rx) = test_app();
@@ -41871,6 +44465,7 @@ async fn plugin_activity_distinguishes_same_name_jobs_in_different_namespaces() 
     app.handle_key(ctrl(KeyCode::Char('c'))).unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_activity_trivy_redraws_stay_on_one_line_in_a_compact_centered_panel() {
     let (mut app, _rx) = app_with_pod();
@@ -43775,6 +46370,7 @@ async fn context_namespace_policy_preserves_bookmarks_workspaces_and_launch_scop
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(unix)]
 fn kubeconfig_reload_plugin() -> crate::config::Plugin {
     let mut plugin = named_plugin(
         "echo",
@@ -43785,6 +46381,7 @@ fn kubeconfig_reload_plugin() -> crate::config::Plugin {
     plugin
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_reload_opens_contexts_and_reconnects_only_after_enter() {
     let (mut app, mut rx) = test_app();
@@ -43828,6 +46425,7 @@ async fn plugin_reload_opens_contexts_and_reconnects_only_after_enter() {
     assert!(!app.ctx_reload);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_reload_cancel_keeps_connection_and_later_selection_reconnects() {
     let (mut app, mut rx) = test_app();
@@ -43850,6 +46448,7 @@ async fn plugin_reload_cancel_keeps_connection_and_later_selection_reconnects() 
     assert!(app.generation > generation);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_reload_ignores_failed_invalid_and_plain_output() {
     for case in ["exit", "invalid", "unknown", "popup", "timeout"] {
@@ -43889,6 +46488,7 @@ async fn plugin_reload_ignores_failed_invalid_and_plain_output() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_reload_ignores_cancelled_and_stale_completions() {
     for case in ["cancel", "run", "generation"] {
@@ -43916,6 +46516,7 @@ async fn plugin_reload_ignores_cancelled_and_stale_completions() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_reload_updates_context_command_completion() {
     for contexts in [vec!["added".to_string(), "renamed".to_string()], vec![]] {
@@ -45330,6 +47931,7 @@ fn find_text(buf: &ratatui::buffer::Buffer, text: &str) -> Option<(u16, u16)> {
 
 #[tokio::test]
 async fn reload_rejects_skin_hex_with_more_than_one_prefix() {
+    let _theme = crate::theme::test_guard();
     let dir = std::env::temp_dir().join(format!("sofka-reload-skin-hex-{}", std::process::id()));
     write_config(
         &dir,
@@ -45468,4 +48070,55 @@ async fn command_failure_footer_styles_its_keys() {
         "d Start debug container · esc/enter dismiss · PgUp/PgDn scroll",
         &["d", "esc/enter", "PgUp/PgDn"],
     );
+}
+
+#[tokio::test]
+async fn config_view_and_reload_layer_xdg_search_dirs_before_user_config() {
+    let root = std::env::temp_dir().join(format!("sofka-app-xdg-config-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+
+    let data_dir = root.join("share").join("sofka");
+    let cfg_dir = root.join("etc-xdg").join("sofka");
+    let user_dir = root.join("user").join("sofka");
+    std::fs::create_dir_all(data_dir.join("conf.d")).unwrap();
+    std::fs::create_dir_all(cfg_dir.join("conf.d")).unwrap();
+    std::fs::create_dir_all(&user_dir).unwrap();
+
+    let data_file = data_dir.join("conf.d").join("10-cluster.yaml");
+    let sys_file = cfg_dir.join("conf.d").join("10-sys.toml");
+    let user_base = user_dir.join("config.toml");
+    std::fs::write(
+        &data_file,
+        "plugins:\n  - name: cluster-tool\n    palette: cluster-tool\n    command: echo\n",
+    )
+    .unwrap();
+    std::fs::write(&sys_file, "[aliases]\nsys = \"deployments\"\n").unwrap();
+    std::fs::write(&user_base, "[skin]\nname = \"nord\"\n").unwrap();
+
+    let (mut app, _rx) = test_app();
+    app.config =
+        crate::config::ConfigLoader::from_dirs(Some(user_dir), vec![cfg_dir], vec![data_dir]);
+    palette(&mut app, "reload");
+    assert!(!app.flash_err, "{}", app.flash);
+    assert!(app.plugins.iter().any(|p| p.name == "cluster-tool"));
+    assert_eq!(
+        app.user_aliases.get("sys").map(String::as_str),
+        Some("deployments")
+    );
+    assert_eq!(app.active_skin.as_deref(), Some("nord"));
+
+    palette(&mut app, "config");
+    let text = app
+        .detail
+        .lines
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    let p_data = text.find(&data_file.display().to_string()).expect(&text);
+    let p_sys = text.find(&sys_file.display().to_string()).expect(&text);
+    let p_user = text.find(&user_base.display().to_string()).expect(&text);
+    assert!(p_data < p_sys && p_sys < p_user, "{text}");
+
+    std::fs::remove_dir_all(&root).unwrap();
 }

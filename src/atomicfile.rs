@@ -30,7 +30,24 @@ const TEMP_ATTEMPTS: u32 = 16;
 /// a `cat`, this process on its next launch — sees either the whole previous
 /// file or the whole new one, never a tear.
 pub fn write(path: &Path, contents: &str) -> Result<(), String> {
-    write_with(path, contents, temp_path)
+    write_bytes(path, contents.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// Write raw `contents` to `path` atomically via a sibling temp file.
+pub fn write_bytes(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    write_bytes_with(path, contents, false, temp_path)
+}
+
+/// Write `contents` to `path` atomically with owner-only permissions (`0o600`
+/// on Unix), creating missing parent directories.
+pub fn write_private(path: &Path, contents: &str) -> Result<(), String> {
+    write_private_bytes(path, contents.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// Write raw `contents` to `path` atomically via a sibling temp file with
+/// owner-only permissions (`0o600` on Unix).
+pub fn write_private_bytes(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    write_bytes_with(path, contents, true, temp_path)
 }
 
 /// Replace an existing file that may hold secrets, such as a kubeconfig, in
@@ -47,9 +64,9 @@ pub fn replace(path: &Path, contents: &str) -> std::io::Result<()> {
     }
     let target = std::fs::canonicalize(path)?;
     let meta = std::fs::metadata(&target)?;
-    let (file, temp) = create_temp(&target, &mut temp_path)?;
+    let (file, temp) = create_temp(&target, false, &mut temp_path)?;
     let replaced = keep_metadata(&file, &target, &meta)
-        .and_then(|()| write_then_rename(file, &temp, &target, contents));
+        .and_then(|()| write_then_rename(file, &temp, &target, contents.as_bytes()));
     if replaced.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
@@ -131,22 +148,35 @@ fn keep_metadata(
 /// [`write`], with the temp-name sequence injectable so the collision path can
 /// be driven from a test — the real names mix in a clock reading and cannot be
 /// predicted from outside.
+#[cfg(test)]
 fn write_with(
     path: &Path,
     contents: &str,
-    mut candidate: impl FnMut(&Path) -> PathBuf,
+    candidate: impl FnMut(&Path) -> PathBuf,
 ) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    write_bytes_with(path, contents.as_bytes(), false, candidate).map_err(|e| e.to_string())
+}
+
+fn parent_to_create(path: &Path) -> Option<&Path> {
+    path.parent().filter(|p| !p.as_os_str().is_empty())
+}
+
+fn write_bytes_with(
+    path: &Path,
+    contents: &[u8],
+    private: bool,
+    mut candidate: impl FnMut(&Path) -> PathBuf,
+) -> std::io::Result<()> {
+    if let Some(dir) = parent_to_create(path) {
+        std::fs::create_dir_all(dir)?;
     }
-    let (file, temp) = create_temp(path, &mut candidate).map_err(|e| e.to_string())?;
-    write_then_rename(file, &temp, path, contents).map_err(|e| {
+    let (file, temp) = create_temp(path, private, &mut candidate)?;
+    write_then_rename(file, &temp, path, contents).inspect_err(|_| {
         // A failed attempt must not litter the state directory with a
         // `sort.toml.tmp…` nobody will ever clean up. Only ever this
         // process's own temp file: `create_new` below refused every name that
         // already existed, so nothing here can delete a file we did not make.
         let _ = std::fs::remove_file(&temp);
-        e.to_string()
     })
 }
 
@@ -162,16 +192,22 @@ fn write_with(
 /// corruption into a retry.
 fn create_temp(
     path: &Path,
+    private: bool,
     candidate: &mut impl FnMut(&Path) -> PathBuf,
 ) -> std::io::Result<(std::fs::File, PathBuf)> {
     let mut taken = None;
     for _ in 0..TEMP_ATTEMPTS {
         let temp = candidate(path);
-        match std::fs::File::options()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-        {
+        let mut options = std::fs::File::options();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        match options.open(&temp) {
             Ok(file) => return Ok((file, temp)),
             // Somebody else's, mid-write. Not ours to truncate, and not ours
             // to clean up either — take the next name instead.
@@ -191,9 +227,9 @@ fn write_then_rename(
     mut file: std::fs::File,
     temp: &Path,
     path: &Path,
-    contents: &str,
+    contents: &[u8],
 ) -> std::io::Result<()> {
-    file.write_all(contents.as_bytes())?;
+    file.write_all(contents)?;
     // Without this the rename can reach disk before the bytes it publishes,
     // so a power loss leaves the target pointing at a zero-filled file —
     // exactly the tear the rename is here to prevent. The directory entry is
@@ -444,6 +480,63 @@ mod tests {
             std::fs::read_dir(&dir).unwrap().count(),
             1,
             "temp file left behind"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bare_relative_filename_does_not_fail_on_empty_parent() {
+        assert_eq!(parent_to_create(Path::new("sort.toml")), None);
+        assert_eq!(parent_to_create(Path::new("")), None);
+        assert_eq!(
+            parent_to_create(Path::new("sub/sort.toml")),
+            Some(Path::new("sub"))
+        );
+
+        const CHILD_ENV: &str = "SOFKA_ATOMICFILE_REL_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            write(Path::new("relative.toml"), "ok").unwrap();
+            assert_eq!(std::fs::read_to_string("relative.toml").unwrap(), "ok");
+            return;
+        }
+        let dir = scratch("relative-filename");
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "atomicfile::tests::bare_relative_filename_does_not_fail_on_empty_parent",
+                "--nocapture",
+            ])
+            .current_dir(&dir)
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("relative.toml")).unwrap(),
+            "ok"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_sets_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = scratch("private");
+        let path = dir.join("secret-state.toml");
+        write_private(&path, "token = \"none\"\n").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "token = \"none\"\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

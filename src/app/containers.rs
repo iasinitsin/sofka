@@ -167,15 +167,17 @@ impl App {
     }
 
     pub(super) fn sync_container_picker(&mut self) {
-        if self.mode != Mode::Containers
-            && !(self.mode == Mode::Command && self.palette_return == Mode::Containers)
-        {
+        if !self.mode_or_under_overlay(Mode::Containers) {
             return;
         }
         let Some((ns, pod)) = &self.container_pod else {
             return;
         };
-        if let Some(obj) = self.store.shared(&format!("{ns}/{pod}")) {
+        if let Some(obj) = self
+            .store
+            .shared(&format!("{ns}/{pod}"))
+            .or_else(|| self.store.shared(&format!("pods/{ns}/{pod}")))
+        {
             self.update_containers(&obj);
         } else {
             self.container_list.clear();

@@ -84,6 +84,7 @@ async fn wrapped_kubeconfig_reaches_discovery_on_startup_and_context_selection()
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_reload_reads_the_changed_kubeconfig_file() {
     const CHILD: &str = "SOFKA_TEST_PLUGIN_KUBECONFIG";
@@ -179,6 +180,8 @@ async fn refresh_key_saves_rotated_oidc_tokens_to_the_kubeconfig() {
             &path,
         );
         command.env(CHILD, &path);
+        // Token refresh comes first and can outlast the test stall deadline.
+        command.env("SOFKA_TEST_STALL_MS", "10000");
         let output = tokio::time::timeout(Duration::from_secs(30), command.output())
             .await
             .unwrap()
@@ -299,10 +302,12 @@ users:
         ),
     )
     .unwrap();
-    let config = crate::k8s::kubeconfig::infer().await.unwrap();
+    let config = crate::k8s::kubeconfig::load(None).unwrap().config;
 
     let (mut app, mut rx) = test_app();
-    app.cluster.client = crate::k8s::build_client(config, false, false).unwrap();
+    app.cluster.client = crate::k8s::build_client(config, false, false)
+        .await
+        .unwrap();
     app.kind = app.cluster.resolve("pods");
     app.kind_plural = "pods".into();
     app.handle_key(press(KeyCode::Char('r'))).unwrap();

@@ -73,28 +73,33 @@ const ARGOCD_APPSYNC_STASH: &str = "sofka.io/argocd-applications-sync";
 /// falls back to an empty `automated: {}`.
 pub(super) fn argocd_suspend_patch(obj: &DynamicObject, suspend: bool) -> Value {
     use base64::Engine;
-    if suspend {
-        let stash = obj.data.pointer("/spec/syncPolicy/automated").map(|v| {
-            base64::engine::general_purpose::STANDARD
-                .encode(serde_json::to_string(v).unwrap_or_default().as_bytes())
-        });
+    let existing_stash = obj
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(ARGOCD_AUTOMATED_STASH));
+    let mut patch = if suspend {
+        let stash = obj
+            .data
+            .pointer("/spec/syncPolicy/automated")
+            .filter(|v| !v.is_null())
+            .map(|v| {
+                base64::engine::general_purpose::STANDARD
+                    .encode(serde_json::to_string(v).unwrap_or_default().as_bytes())
+            });
         let mut patch = json!({"spec": {"syncPolicy": {"automated": null}}});
         if let Some(s) = stash {
             patch["metadata"]["annotations"][ARGOCD_AUTOMATED_STASH] = json!(s);
         }
         patch
     } else {
-        let annotation = obj
-            .metadata
-            .annotations
-            .as_ref()
-            .and_then(|a| a.get(ARGOCD_AUTOMATED_STASH));
-        match annotation {
+        match existing_stash {
             Some(s) => {
                 let decoded = base64::engine::general_purpose::STANDARD
                     .decode(s)
                     .ok()
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .filter(|v| v.is_object());
                 let mut patch =
                     json!({"metadata": {"annotations": {ARGOCD_AUTOMATED_STASH: null}}});
                 patch["spec"]["syncPolicy"]["automated"] = decoded.unwrap_or_else(|| json!({}));
@@ -102,7 +107,16 @@ pub(super) fn argocd_suspend_patch(obj: &DynamicObject, suspend: bool) -> Value 
             }
             None => json!({"spec": {"syncPolicy": {"automated": {}}}}),
         }
+    };
+    if let Some(rv) = obj
+        .metadata
+        .resource_version
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        patch["metadata"]["resourceVersion"] = json!(rv);
     }
+    patch
 }
 
 /// ArgoCD ApplicationSet suspend/resume patch, built from the live object.
@@ -111,59 +125,133 @@ pub(super) fn argocd_suspend_patch(obj: &DynamicObject, suspend: bool) -> Value 
 /// (a string: `sync`, `create-only`, `create-update`, `create-delete`). There is
 /// no `none`/`disabled` mode, so suspend sets it to `create-only` (closest to
 /// suspended — stops updates/deletes of existing child Applications). The
-/// original value is base64-stashed into an annotation so resume restores it
-/// exactly. When the annotation is absent, resume falls back to `"sync"`.
+/// original value (or `null` when unset) is base64-stashed into an annotation
+/// so resume restores it exactly without escalating unset policies to `"sync"`,
+/// and re-suspending an already-stashed ApplicationSet keeps the original stash.
 pub(super) fn argocd_appset_suspend_patch(obj: &DynamicObject, suspend: bool) -> Value {
     use base64::Engine;
     const SUSPEND_MODE: &str = "create-only";
-    if suspend {
-        let current = obj
-            .data
-            .pointer("/spec/syncPolicy/applicationsSync")
-            .and_then(Value::as_str)
-            .unwrap_or("sync");
-        let stash = base64::engine::general_purpose::STANDARD.encode(
-            serde_json::to_string(current)
-                .unwrap_or_default()
-                .as_bytes(),
-        );
-        json!({
+    let existing_stash = obj
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(ARGOCD_APPSYNC_STASH));
+    let mut patch = if suspend {
+        let mut patch = json!({
             "spec": {"syncPolicy": {"applicationsSync": SUSPEND_MODE}},
-            "metadata": {"annotations": {ARGOCD_APPSYNC_STASH: stash}}
-        })
+        });
+        if existing_stash.is_none() {
+            let current = obj
+                .data
+                .pointer("/spec/syncPolicy/applicationsSync")
+                .and_then(Value::as_str)
+                .map(|s| json!(s))
+                .unwrap_or(Value::Null);
+            let stash = base64::engine::general_purpose::STANDARD.encode(
+                serde_json::to_string(&current)
+                    .unwrap_or_default()
+                    .as_bytes(),
+            );
+            patch["metadata"]["annotations"][ARGOCD_APPSYNC_STASH] = json!(stash);
+        }
+        patch
     } else {
-        let annotation = obj
-            .metadata
-            .annotations
-            .as_ref()
-            .and_then(|a| a.get(ARGOCD_APPSYNC_STASH));
-        match annotation {
+        match existing_stash {
             Some(s) => {
                 let decoded = base64::engine::general_purpose::STANDARD
                     .decode(s)
                     .ok()
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                    .and_then(|v| v.as_str().map(String::from));
-                let restored = decoded.unwrap_or_else(|| "sync".into());
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+                let restored = match decoded {
+                    Some(Value::String(mode)) => json!(mode),
+                    _ => Value::Null,
+                };
                 json!({
                     "spec": {"syncPolicy": {"applicationsSync": restored}},
                     "metadata": {"annotations": {ARGOCD_APPSYNC_STASH: null}}
                 })
             }
-            None => json!({"spec": {"syncPolicy": {"applicationsSync": "sync"}}}),
+            None => json!({"spec": {"syncPolicy": {"applicationsSync": null}}}),
         }
+    };
+    if let Some(rv) = obj
+        .metadata
+        .resource_version
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        patch["metadata"]["resourceVersion"] = json!(rv);
     }
+    patch
 }
 
-/// ArgoCD sync patch. Setting the top-level `operation.sync` field triggers a
-/// manual sync — the same mechanism the ArgoCD API server's `SyncApplication`
-/// endpoint uses. The controller fills in the revision from `spec.source`.
+/// Why [`argocd_sync_patch`] refuses an Application: the same text as Argo
+/// CD's `ErrAnotherOperationInProgress`.
+pub(super) const ARGOCD_OPERATION_IN_PROGRESS: &str = "another operation is already in progress";
+
+/// ArgoCD sync patch, built from the live Application. Setting the top-level
+/// `operation.sync` field triggers a manual sync — the same mechanism the
+/// ArgoCD API server's `SyncApplication` endpoint uses. The controller fills
+/// in the revision from `spec.source`, but it reads `syncOptions` and `retry`
+/// only from `operation` (not `spec.syncPolicy`), so both are copied from
+/// `spec.syncPolicy` just as `SyncApplication` does. `initiatedBy` names
+/// sofka, so the Argo CD UI and `operationState` show who started the sync.
+///
+/// Like `SyncApplication`, it refuses while an operation is pending or
+/// running instead of rewriting it. When the fetched object carries a
+/// `metadata.resourceVersion`, it is pinned in the patch so Kubernetes rejects
+/// the write with `409 Conflict` if the Application changed between GET and
+/// PATCH, for example because someone else started a sync.
+///
 /// A manual sync never prunes unless the operation asks for it;
-/// `syncPolicy.automated.prune` only applies to automated syncs. `prune` is
-/// always written: a merge patch keeps fields it omits, so a plain sync sent
-/// while a pruning operation is still pending would otherwise prune too.
-pub(super) fn argocd_sync_patch(prune: bool) -> Value {
-    json!({ "operation": { "sync": { "prune": prune } } })
+/// `syncPolicy.automated.prune` only applies to automated syncs.
+pub(super) fn argocd_sync_patch(
+    obj: &DynamicObject,
+    prune: bool,
+    resources: &[crate::argocd::ResourceRef],
+) -> Result<Value, &'static str> {
+    if crate::argocd::operation_requested(obj) {
+        return Err(ARGOCD_OPERATION_IN_PROGRESS);
+    }
+    let mut sync = json!({ "prune": prune });
+    if !resources.is_empty() {
+        sync["resources"] = Value::Array(
+            resources
+                .iter()
+                .map(crate::argocd::ResourceRef::to_sync_json)
+                .collect(),
+        );
+    }
+    if let Some(options) = obj
+        .data
+        .pointer("/spec/syncPolicy/syncOptions")
+        .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+    {
+        sync["syncOptions"] = options.clone();
+    }
+
+    let mut operation = json!({
+        "initiatedBy": { "username": "sofka" },
+        "sync": sync,
+    });
+    if let Some(retry) = obj
+        .data
+        .pointer("/spec/syncPolicy/retry")
+        .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+    {
+        operation["retry"] = retry.clone();
+    }
+
+    let mut patch = json!({ "operation": operation });
+    if let Some(rv) = obj
+        .metadata
+        .resource_version
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        patch["metadata"] = json!({ "resourceVersion": rv });
+    }
+    Ok(patch)
 }
 
 /// ArgoCD refresh patch, the same annotations Argo CD's own `RefreshApp`
@@ -212,9 +300,15 @@ pub(super) fn csr_decision_body(
     } else {
         ("Denied", "denied")
     };
-    let mut body = serde_json::to_value(obj).unwrap_or_default();
+    let mut body = match serde_json::to_value(obj) {
+        Ok(Value::Object(map)) => Value::Object(map),
+        _ => json!({}),
+    };
     body["apiVersion"] = json!(api_version);
     body["kind"] = json!(kind);
+    if !body.get("status").is_some_and(Value::is_object) {
+        body["status"] = json!({});
+    }
     let conditions = &mut body["status"]["conditions"];
     if !conditions.is_array() {
         *conditions = json!([]);
@@ -377,12 +471,33 @@ pub(super) fn node_targets_label(targets: &[String]) -> String {
     }
 }
 
-/// What manages `obj`, if anything: its Flux owner (from the toolkit labels)
+/// Who reverts a manual change to `obj`: its Flux owner or Argo CD Application.
+/// Argo's `app.kubernetes.io/instance` label is skipped: every Helm chart sets
+/// it, so it alone does not mean Argo CD manages the workload.
+pub(super) fn gitops_managed_by(obj: &DynamicObject) -> Option<String> {
+    if let Some(flux) = flux_managed_by(obj) {
+        return Some(flux);
+    }
+    let app = crate::argocd::owner_ref(obj)
+        .filter(|r| r.exact)
+        .map(|r| r.name)
+        .or_else(|| {
+            obj.metadata
+                .labels
+                .as_ref()?
+                .get("argocd.argoproj.io/instance")
+                .filter(|v| !v.is_empty())
+                .cloned()
+        })?;
+    Some(format!("Argo CD Application {app}"))
+}
+
+/// What manages `obj`, if anything: its GitOps owner (Flux or Argo CD)
 /// preferred, else its controller/owner reference. Used to warn that a delete
-/// will be recreated.
+/// or edit will be recreated or reverted.
 pub(super) fn managed_by(obj: &DynamicObject) -> Option<String> {
-    if let Some(f) = flux_managed_by(obj) {
-        return Some(f);
+    if let Some(gitops) = gitops_managed_by(obj) {
+        return Some(gitops);
     }
     let owners = obj.metadata.owner_references.as_ref()?;
     let owner = owners
@@ -439,16 +554,7 @@ pub(super) fn drainable_pod(pod: &Pod) -> bool {
     {
         return false;
     }
-    if pod
-        .metadata
-        .owner_references
-        .as_ref()
-        .is_some_and(|owners| {
-            owners
-                .iter()
-                .any(|owner| owner.kind.eq_ignore_ascii_case("DaemonSet"))
-        })
-    {
+    if super::drain::is_daemonset_pod(pod) {
         return false;
     }
     !matches!(
@@ -628,28 +734,51 @@ impl App {
         })
     }
 
+    /// Whether `kind` is an ArgoCD CRD (Application or ApplicationSet, group
+    /// `argoproj.io`). The plurals are generic, so the group is checked too —
+    /// only the real ArgoCD CRDs get the `t` menu.
+    pub(super) fn is_argocd_kind(kind: &Kind) -> bool {
+        matches!(kind.ar.plural.as_str(), "applications" | "applicationsets")
+            && kind.ar.group == ARGOCD_GROUP
+    }
+
+    /// Whether `kind` is an ArgoCD Application (not ApplicationSet). Gates
+    /// "Sync now", which patches the `operation` field — ApplicationSet has no
+    /// such field.
+    pub(super) fn is_argocd_app_kind(kind: &Kind) -> bool {
+        kind.ar.plural == "applications" && kind.ar.group == ARGOCD_GROUP
+    }
+
     /// Whether the current kind is an ArgoCD CRD (Application or
     /// ApplicationSet, group `argoproj.io`). The plurals are generic, so the
     /// group is checked too — only the real ArgoCD CRDs get the `t` menu.
     pub fn argocd_kind(&self) -> bool {
-        matches!(
-            self.kind_plural.as_str(),
-            "applications" | "applicationsets"
-        ) && self
-            .kind
-            .as_ref()
-            .is_some_and(|k| k.ar.group == ARGOCD_GROUP)
+        self.kind.as_ref().is_some_and(Self::is_argocd_kind)
     }
 
     /// Whether the current kind is an ArgoCD Application (not ApplicationSet).
     /// Gates "Sync now", which patches the `operation` field — ApplicationSet
     /// has no such field.
     pub fn argocd_app_kind(&self) -> bool {
-        self.kind_plural == "applications"
-            && self
-                .kind
-                .as_ref()
-                .is_some_and(|k| k.ar.group == ARGOCD_GROUP)
+        self.kind.as_ref().is_some_and(Self::is_argocd_app_kind)
+    }
+
+    /// The kind targeted by the `t` action menu: an explicit override when
+    /// opened from `:argocd`, otherwise the table's current kind.
+    pub(super) fn action_menu_target_kind(&self) -> Option<&Kind> {
+        self.action_menu_kind.as_ref().or(self.kind.as_ref())
+    }
+
+    /// Title prefix for the `t` action menu popup.
+    pub fn action_menu_subject(&self) -> &'static str {
+        let kind = self.action_menu_target_kind();
+        if kind.is_some_and(|k| k.ar.plural == "cronjobs") {
+            "CronJob"
+        } else if kind.is_some_and(Self::is_argocd_kind) {
+            "ArgoCD"
+        } else {
+            "Flux"
+        }
     }
 
     /// Whether the current kind is CronJobs, which get their own `t` menu
@@ -658,15 +787,20 @@ impl App {
         self.kind_plural == "cronjobs"
     }
 
-    /// The items shown in the `t` action menu for the current kind.
+    /// The items shown in the `t` action menu for the target kind, or the
+    /// selective-sync menu opened with `s` in `:argocd`.
     pub fn action_menu_items(&self) -> &'static [&'static str] {
-        if self.cronjob_kind() {
+        if !self.action_menu_selective.is_empty() {
+            return ARGOCD_SELECTIVE_MENU_ITEMS;
+        }
+        let kind = self.action_menu_target_kind();
+        if kind.is_some_and(|k| k.ar.plural == "cronjobs") {
             CRONJOB_MENU_ITEMS
-        } else if self.argocd_app_kind() {
+        } else if kind.is_some_and(Self::is_argocd_app_kind) {
             ARGOCD_MENU_ITEMS
-        } else if self.argocd_kind() {
+        } else if kind.is_some_and(Self::is_argocd_kind) {
             ARGOCD_APPSET_MENU_ITEMS
-        } else if self.kind.as_ref().is_some_and(|kind| {
+        } else if kind.is_some_and(|kind| {
             matches!(
                 (kind.ar.group.as_str(), kind.ar.plural.as_str()),
                 ("helm.toolkit.fluxcd.io", "helmreleases")
@@ -749,17 +883,47 @@ pub(super) fn list_page(state: &mut ListState, len: usize, rows: usize, down: bo
     state.select(Some(next));
 }
 
+/// Maximum raw clipboard payload for OSC 52 (`74_994` raw bytes = `99_992`
+/// base64 bytes, so `\x1b]52;c;<b64>\x07` stays within the 100 KB terminal
+/// OSC limit).
+pub(super) const OSC52_MAX_BYTES: usize = 74_994;
+
+const CLIPBOARD_TOOL_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(not(test))]
+const BROWSER_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Outcome of a background clipboard write. When local OS tools are unavailable
+/// and OSC 52 is used, the escape sequence is returned to the main loop via
+/// `Msg::ClipboardCopied` instead of writing concurrently to `/dev/tty`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct ClipboardOutcome {
+    pub copied: bool,
+    pub osc52: Option<String>,
+}
+
+pub(super) fn should_use_clip_exe(is_windows: bool, wsl_interop: bool, wsl_distro: bool) -> bool {
+    is_windows || wsl_interop || wsl_distro
+}
+
 /// Copy text to the system clipboard via the first available OS tool, falling
-/// back to OSC 52 for remote terminals where local clipboard tools are absent.
-pub(super) fn copy_to_clipboard(text: &str) -> bool {
-    if std::env::var_os("WSL_INTEROP").is_some() || std::env::var_os("WSL_DISTRO_NAME").is_some() {
+/// back to an OSC 52 sequence for the main terminal loop when local clipboard
+/// tools are absent.
+pub(super) fn copy_to_clipboard(text: &str) -> ClipboardOutcome {
+    if should_use_clip_exe(
+        cfg!(windows),
+        std::env::var_os("WSL_INTEROP").is_some(),
+        std::env::var_os("WSL_DISTRO_NAME").is_some(),
+    ) {
         // Use a BOM and UTF-16LE so clip.exe does not use the Windows code page.
         let input: Vec<u8> = std::iter::once(0xfeff)
             .chain(text.encode_utf16())
             .flat_map(u16::to_le_bytes)
             .collect();
         if copy_with_tool("clip.exe", &[], &input) {
-            return true;
+            return ClipboardOutcome {
+                copied: true,
+                osc52: None,
+            };
         }
     }
     let candidates: &[(&str, &[&str])] = &[
@@ -770,43 +934,206 @@ pub(super) fn copy_to_clipboard(text: &str) -> bool {
     ];
     for (cmd, args) in candidates {
         if copy_with_tool(cmd, args, text.as_bytes()) {
-            return true;
+            return ClipboardOutcome {
+                copied: true,
+                osc52: None,
+            };
         }
     }
-    copy_to_clipboard_osc52(text)
+    match try_osc52_sequence(text) {
+        Some(seq) => ClipboardOutcome {
+            copied: true,
+            osc52: Some(seq),
+        },
+        None => ClipboardOutcome::default(),
+    }
 }
 
-/// Open `url` with the desktop's opener. Over SSH the opener would run on
-/// the remote host, so this reports `false` there.
-#[cfg(not(test))]
-pub(super) fn open_in_browser(url: &str) -> bool {
-    use std::process::{Command, Stdio};
+/// Validate that `url` is a strict `http://` or `https://` URL with a valid
+/// host/port and no control characters, bidi controls, or userinfo, and
+/// percent-encode RFC 3986-disallowed characters (such as spaces, quotes,
+/// braces, pipes, or backslashes in Kibana/Grafana/JSON query templates) in
+/// the path/query/fragment before passing the argument to an OS URL opener.
+pub(super) fn prepare_browser_url(url: &str) -> Option<String> {
+    let (scheme, rest) = if let Some(rest) = url.strip_prefix("http://") {
+        ("http://", rest)
+    } else {
+        ("https://", url.strip_prefix("https://")?)
+    };
+    if url
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+    {
+        return None;
+    }
+    let (authority, tail) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty()
+        || authority.contains(['@', ';', ','])
+        || authority.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let valid_port = |port: &str| {
+        !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+    };
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let (ipv6, port_part) = after_open.split_once(']')?;
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        if !port_part.is_empty() && !port_part.strip_prefix(':').is_some_and(valid_port) {
+            return None;
+        }
+    } else {
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        if let Some(port) = port
+            && !valid_port(port)
+        {
+            return None;
+        }
+        if host.is_empty()
+            || host.starts_with(['-', '.'])
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        {
+            return None;
+        }
+    }
 
+    let mut out = String::with_capacity(url.len());
+    out.push_str(scheme);
+    out.push_str(authority);
+    encode_browser_url_tail(tail, &mut out);
+    Some(out)
+}
+
+/// Percent-encode bytes outside the RFC 3986 path/query/fragment character set
+/// while preserving valid percent-escapes (`%XX`) and RFC 3986 delimiters
+/// (`unreserved`, `sub-delims` including `'`, `:`, `@`, `/`, `?`, `#`).
+fn encode_browser_url_tail(tail: &str, out: &mut String) {
+    use std::fmt::Write as _;
+
+    let bytes = tail.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push('%');
+            out.push(bytes[i + 1] as char);
+            out.push(bytes[i + 2] as char);
+            i += 3;
+            continue;
+        }
+        if is_rfc3986_tail_byte(b) {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+        i += 1;
+    }
+}
+
+fn is_rfc3986_tail_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b':'
+                | b'@'
+                | b'/'
+                | b'?'
+                | b'#'
+        )
+}
+
+#[cfg(test)]
+pub(super) fn valid_browser_url(url: &str) -> bool {
+    prepare_browser_url(url).is_some()
+}
+
+/// Open `url` with the desktop's opener without blocking the UI thread. Over
+/// SSH the opener would run on the remote host, so this reports `false` there.
+#[cfg(not(test))]
+pub(super) async fn open_in_browser_async(url: &str) -> bool {
+    use std::process::Stdio;
+
+    let Some(safe_url) = prepare_browser_url(url) else {
+        return false;
+    };
     if std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some() {
         return false;
     }
     let mut command = if cfg!(target_os = "macos") {
-        Command::new("open")
+        tokio::process::Command::new("open")
     } else if cfg!(windows) {
         // `cmd /c start` would split the URL at `&`.
-        let mut command = Command::new("rundll32");
+        let mut command = tokio::process::Command::new("rundll32");
         command.arg("url.dll,FileProtocolHandler");
         command
     } else {
-        Command::new("xdg-open")
+        tokio::process::Command::new("xdg-open")
     };
-    command
-        .arg(url)
+    let Ok(mut child) = command
+        .arg(&safe_url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+        .spawn()
+    else {
+        return false;
+    };
+    match tokio::time::timeout(BROWSER_OPEN_TIMEOUT, child.wait()).await {
+        Ok(Ok(status)) => status.success(),
+        Ok(Err(_)) => false,
+        // Some desktop openers (e.g. `xdg-open` launching a new browser) stay
+        // alive until the browser closes; reap asynchronously without killing
+        // the browser or wedging the task.
+        Err(_) => {
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+            true
+        }
+    }
 }
 
 fn copy_with_tool(cmd: &str, args: &[&str], input: &[u8]) -> bool {
+    copy_with_tool_timeout(cmd, args, input, CLIPBOARD_TOOL_TIMEOUT)
+}
+
+pub(super) fn copy_with_tool_timeout(
+    cmd: &str,
+    args: &[&str],
+    input: &[u8],
+    timeout: Duration,
+) -> bool {
     use std::io::Write;
     use std::process::{Command, Stdio};
+    use std::time::Instant;
 
     let Ok(mut child) = Command::new(cmd)
         .args(args)
@@ -817,32 +1144,67 @@ fn copy_with_tool(cmd: &str, args: &[&str], input: &[u8]) -> bool {
     else {
         return false;
     };
-    // Close stdin before waiting. Both the write and the process must succeed.
-    let wrote = child
-        .stdin
-        .take()
-        .map(|mut stdin| stdin.write_all(input).is_ok())
-        .unwrap_or(false);
-    let ok = child.wait().map(|s| s.success()).unwrap_or(false);
-    wrote && ok
-}
-
-pub(super) fn copy_to_clipboard_osc52(text: &str) -> bool {
-    use std::fs::OpenOptions;
-    use std::io::{Write, stdout};
-
-    let sequence = osc52_sequence(text);
-    if let Ok(mut tty) = OpenOptions::new().write(true).open("/dev/tty") {
-        return tty
-            .write_all(sequence.as_bytes())
-            .and_then(|_| tty.flush())
-            .is_ok();
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    };
+    // Write stdin on a helper thread so a clipboard tool that stops reading
+    // cannot block the caller past `timeout`. Killing `child` on timeout
+    // closes the read end of the pipe and unblocks `write_all` with EPIPE.
+    let (wrote_tx, wrote_rx) = std::sync::mpsc::sync_channel(1);
+    let payload = input.to_vec();
+    if std::thread::Builder::new()
+        .name("sofka-clipboard-stdin".into())
+        .spawn(move || {
+            let ok = stdin.write_all(&payload).is_ok();
+            drop(stdin);
+            let _ = wrote_tx.send(ok);
+        })
+        .is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
     }
 
-    let mut out = stdout();
-    out.write_all(sequence.as_bytes())
-        .and_then(|_| out.flush())
-        .is_ok()
+    let deadline = Instant::now() + timeout;
+    let mut poll_ms = 1u64;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                let wait = Duration::from_millis(poll_ms).min(deadline - now);
+                std::thread::sleep(wait);
+                poll_ms = (poll_ms * 2).min(10);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let Some(status) = status else {
+        return false;
+    };
+    let wrote = wrote_rx
+        .recv_timeout(Duration::from_millis(100))
+        .unwrap_or(false);
+    wrote && status.success()
+}
+
+pub(super) fn try_osc52_sequence(text: &str) -> Option<String> {
+    if text.len() > OSC52_MAX_BYTES {
+        return None;
+    }
+    Some(osc52_sequence(text))
 }
 
 pub(super) fn osc52_sequence(text: &str) -> String {
@@ -1007,6 +1369,7 @@ pub(super) fn ivalue(v: &Value, path: &[&str]) -> Option<i64> {
 }
 
 /// Recursively flatten an object and its owned children into xray rows.
+/// Guards against cyclic `ownerReferences` and pathological depths.
 pub(super) fn emit_xray(
     kind: &str,
     obj: &DynamicObject,
@@ -1014,6 +1377,30 @@ pub(super) fn emit_xray(
     children: &std::collections::HashMap<String, Vec<(String, DynamicObject)>>,
     items: &mut Vec<XrayItem>,
 ) {
+    let mut active = HashSet::new();
+    emit_xray_inner(kind, obj, depth, children, &mut active, items);
+}
+
+fn emit_xray_inner<'a>(
+    kind: &str,
+    obj: &'a DynamicObject,
+    depth: usize,
+    children: &'a std::collections::HashMap<String, Vec<(String, DynamicObject)>>,
+    active: &mut HashSet<&'a str>,
+    items: &mut Vec<XrayItem>,
+) {
+    const MAX_XRAY_DEPTH: usize = 64;
+    const MAX_XRAY_ITEMS: usize = 10_000;
+    if depth > MAX_XRAY_DEPTH || items.len() >= MAX_XRAY_ITEMS {
+        return;
+    }
+    let uid = obj.metadata.uid.as_deref();
+    if let Some(uid) = uid
+        && !active.insert(uid)
+    {
+        return;
+    }
+
     let name = obj.metadata.name.clone().unwrap_or_default();
     let ns = obj.metadata.namespace.clone().unwrap_or_default();
     items.push(XrayItem {
@@ -1026,17 +1413,23 @@ pub(super) fn emit_xray(
         pod: (kind == "pod").then(|| Box::new(obj.clone())),
     });
 
-    if let Some(uid) = &obj.metadata.uid
+    if let Some(uid) = uid
         && let Some(kids) = children.get(uid)
     {
         for (clabel, cobj) in kids {
-            emit_xray(clabel, cobj, depth + 1, children, items);
+            if items.len() >= MAX_XRAY_ITEMS {
+                break;
+            }
+            emit_xray_inner(clabel, cobj, depth + 1, children, active, items);
         }
     }
 
     // Pods expand into their containers as leaves.
     if kind == "pod" {
         for c in container_names(obj) {
+            if items.len() >= MAX_XRAY_ITEMS {
+                break;
+            }
             items.push(XrayItem {
                 depth: depth + 1,
                 kind: "container".into(),
@@ -1047,6 +1440,10 @@ pub(super) fn emit_xray(
                 pod: None,
             });
         }
+    }
+
+    if let Some(uid) = uid {
+        active.remove(uid);
     }
 }
 

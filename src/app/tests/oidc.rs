@@ -16,6 +16,8 @@ async fn refresh_key_uses_a_refreshed_oidc_token() {
                 "--nocapture",
             ])
             .env(CHILD, "1")
+            // Token refresh comes first and can outlast the test stall deadline.
+            .env("SOFKA_TEST_STALL_MS", "10000")
             .env(
                 "SSL_CERT_FILE",
                 concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls/ca.pem"),
